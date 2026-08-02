@@ -1,0 +1,364 @@
+//! MPRIS (org.mpris.MediaPlayer2) D-Bus interface, so media keys, playerctl,
+//! desktop shells and remote controllers can drive spndl. Runs on its own
+//! thread; commands flow back to the app over a channel, state is read from
+//! the player's shared atomics plus a snapshot the app keeps fresh.
+//!
+//! If there is no session bus (plain TTY on a server), this fails softly:
+//! one status message, feature off.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+
+use crate::player::{Shared, State, SRC_RATE};
+
+pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.spndl";
+const PATH: &str = "/org/mpris/MediaPlayer2";
+const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+
+#[derive(Debug)]
+pub enum MprisCmd {
+    PlayPause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    /// Relative seek in source frames.
+    SeekFrames(i64),
+    /// Absolute position (frames) within the given 1-based track number.
+    SetPosition {
+        track_number: u32,
+        frames: u64,
+    },
+    SetVolume(f64),
+    SetShuffle(bool),
+    /// "None" | "Track" | "Playlist"
+    SetLoop(String),
+    Quit,
+    /// Bus unavailable; carried up so the app can show why once.
+    Unavailable(String),
+}
+
+/// Snapshot of what's playing, kept current by the app each frame.
+#[derive(Clone, Default, PartialEq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub length_secs: u64,
+    pub track_number: Option<u32>,
+    pub shuffle: bool,
+    pub loop_status: String,
+}
+
+fn us_to_frames(us: i64) -> i64 {
+    (us as i128 * SRC_RATE as i128 / 1_000_000) as i64
+}
+
+struct Root {
+    tx: Sender<MprisCmd>,
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2")]
+impl Root {
+    fn raise(&self) {}
+
+    fn quit(&self) {
+        let _ = self.tx.send(MprisCmd::Quit);
+    }
+
+    #[zbus(property)]
+    fn can_quit(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_raise(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn has_track_list(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn identity(&self) -> &str {
+        "spndl"
+    }
+
+    #[zbus(property)]
+    fn supported_uri_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn supported_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct PlayerIface {
+    tx: Sender<MprisCmd>,
+    shared: Arc<Shared>,
+    now: Arc<Mutex<NowPlaying>>,
+}
+
+fn playback_status(shared: &Shared) -> &'static str {
+    match shared.state() {
+        State::Playing => "Playing",
+        State::Paused => "Paused",
+        State::Stopped => "Stopped",
+    }
+}
+
+fn metadata_map(now: &NowPlaying) -> HashMap<String, OwnedValue> {
+    let mut m = HashMap::new();
+    let mut put = |k: &str, v: Value<'_>| {
+        if let Ok(ov) = OwnedValue::try_from(v) {
+            m.insert(k.to_string(), ov);
+        }
+    };
+    let track_path = match now.track_number {
+        Some(n) => format!("/org/spndl/track/{n}"),
+        None => NO_TRACK.to_string(),
+    };
+    if let Ok(p) = ObjectPath::try_from(track_path) {
+        put("mpris:trackid", Value::from(p));
+    }
+    if now.track_number.is_some() {
+        put(
+            "mpris:length",
+            Value::from(now.length_secs as i64 * 1_000_000),
+        );
+        put("xesam:title", Value::from(now.title.clone()));
+        put("xesam:album", Value::from(now.album.clone()));
+        put("xesam:artist", Value::from(vec![now.artist.clone()]));
+        if let Some(n) = now.track_number {
+            put("xesam:trackNumber", Value::from(n as i32));
+        }
+    }
+    m
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+impl PlayerIface {
+    fn next(&self) {
+        let _ = self.tx.send(MprisCmd::Next);
+    }
+
+    fn previous(&self) {
+        let _ = self.tx.send(MprisCmd::Previous);
+    }
+
+    fn pause(&self) {
+        let _ = self.tx.send(MprisCmd::Pause);
+    }
+
+    fn play_pause(&self) {
+        let _ = self.tx.send(MprisCmd::PlayPause);
+    }
+
+    fn stop(&self) {
+        let _ = self.tx.send(MprisCmd::Stop);
+    }
+
+    fn play(&self) {
+        let _ = self.tx.send(MprisCmd::Play);
+    }
+
+    fn seek(&self, offset_us: i64) {
+        let _ = self.tx.send(MprisCmd::SeekFrames(us_to_frames(offset_us)));
+    }
+
+    fn set_position(&self, track_id: ObjectPath<'_>, position_us: i64) {
+        if position_us < 0 {
+            return;
+        }
+        if let Some(n) = track_id
+            .as_str()
+            .strip_prefix("/org/spndl/track/")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let _ = self.tx.send(MprisCmd::SetPosition {
+                track_number: n,
+                frames: us_to_frames(position_us) as u64,
+            });
+        }
+    }
+
+    fn open_uri(&self, _uri: String) {}
+
+    #[zbus(property)]
+    fn playback_status(&self) -> &str {
+        playback_status(&self.shared)
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        self.now
+            .lock()
+            .map(|n| n.loop_status.clone())
+            .unwrap_or_else(|_| "None".into())
+    }
+
+    #[zbus(property)]
+    fn set_loop_status(&self, s: String) {
+        let _ = self.tx.send(MprisCmd::SetLoop(s));
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn set_rate(&self, _r: f64) {}
+
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        self.now.lock().map(|n| n.shuffle).unwrap_or(false)
+    }
+
+    #[zbus(property)]
+    fn set_shuffle(&self, on: bool) {
+        let _ = self.tx.send(MprisCmd::SetShuffle(on));
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        self.now
+            .lock()
+            .map(|n| metadata_map(&n))
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn volume(&self) -> f64 {
+        self.shared.volume.load(Relaxed) as f64 / 100.0
+    }
+
+    #[zbus(property)]
+    fn set_volume(&self, v: f64) {
+        let _ = self.tx.send(MprisCmd::SetVolume(v));
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        (self.shared.pos_frames() as i128 * 1_000_000 / SRC_RATE as i128) as i64
+    }
+
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+}
+
+/// Serve MPRIS until the process exits. Also emits PropertiesChanged when the
+/// visible state moves, so `playerctl --follow` and shell widgets update.
+pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisCmd>) {
+    std::thread::Builder::new()
+        .name("mpris".into())
+        .spawn(move || {
+            let conn = zbus::blocking::connection::Builder::session()
+                .and_then(|b| b.name(BUS_NAME))
+                .and_then(|b| b.serve_at(PATH, Root { tx: tx.clone() }))
+                .and_then(|b| {
+                    b.serve_at(
+                        PATH,
+                        PlayerIface {
+                            tx: tx.clone(),
+                            shared: shared.clone(),
+                            now: now.clone(),
+                        },
+                    )
+                })
+                .and_then(|b| b.build());
+            let conn = match conn {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(MprisCmd::Unavailable(e.to_string()));
+                    return;
+                }
+            };
+
+            let mut last_status = "";
+            let mut last_now = NowPlaying::default();
+            let mut last_vol = u8::MAX;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let status = playback_status(&shared);
+                let snap = now.lock().map(|n| n.clone()).unwrap_or_default();
+                let vol = shared.volume.load(Relaxed);
+
+                let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
+                if status != last_status {
+                    changed.insert("PlaybackStatus", Value::from(status));
+                    last_status = status;
+                }
+                if snap != last_now {
+                    let meta = metadata_map(&snap);
+                    let meta: HashMap<String, Value<'_>> =
+                        meta.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+                    changed.insert("Metadata", Value::from(meta));
+                    changed.insert("Shuffle", Value::from(snap.shuffle));
+                    changed.insert("LoopStatus", Value::from(snap.loop_status.clone()));
+                    last_now = snap;
+                }
+                if vol != last_vol {
+                    changed.insert("Volume", Value::from(vol as f64 / 100.0));
+                    last_vol = vol;
+                }
+                if !changed.is_empty() {
+                    let _ = conn.emit_signal(
+                        Option::<&str>::None,
+                        PATH,
+                        "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged",
+                        &("org.mpris.MediaPlayer2.Player", changed, Vec::<&str>::new()),
+                    );
+                }
+            }
+        })
+        .ok();
+}

@@ -3,6 +3,7 @@ mod cd;
 mod config;
 mod demo;
 mod meta;
+mod mpris;
 mod player;
 mod resume;
 mod theme;

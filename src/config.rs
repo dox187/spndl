@@ -13,6 +13,8 @@ pub struct Config {
     pub volume: u8,
     /// Startup visualizer: "spectrum" | "vu" | "scope" | "disc".
     pub visualizer: String,
+    /// Serve the MPRIS D-Bus interface (media keys, playerctl).
+    pub mpris: bool,
 }
 
 impl Default for Config {
@@ -22,6 +24,7 @@ impl Default for Config {
             theme: "hifi".into(),
             volume: 80,
             visualizer: "spectrum".into(),
+            mpris: true,
         }
     }
 }

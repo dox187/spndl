@@ -44,7 +44,10 @@ impl ResumeStore {
     /// `force`, e.g. on quit/eject).
     pub fn set(&mut self, disc_id: &str, track_index: usize, frames: u64, force: bool) {
         let significant = match self.map.get(disc_id) {
-            Some(e) => e.track_index != track_index || e.frames.abs_diff(frames) >= WRITE_GRANULARITY_FRAMES,
+            Some(e) => {
+                e.track_index != track_index
+                    || e.frames.abs_diff(frames) >= WRITE_GRANULARITY_FRAMES
+            }
             None => true,
         };
         if !significant && !force {

@@ -16,6 +16,7 @@ use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
 use crate::config::Config;
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, MetaEvent};
+use crate::mpris::{self, MprisCmd, NowPlaying};
 use crate::player::{Cmd, PlaySpec, Player, State, SRC_RATE};
 use crate::resume::ResumeStore;
 use crate::theme::{self, Theme};
@@ -43,6 +44,14 @@ impl Repeat {
             Repeat::Off => "off",
             Repeat::Track => "track",
             Repeat::Disc => "disc",
+        }
+    }
+
+    pub fn mpris_label(self) -> &'static str {
+        match self {
+            Repeat::Off => "None",
+            Repeat::Track => "Track",
+            Repeat::Disc => "Playlist",
         }
     }
 }
@@ -76,6 +85,8 @@ pub struct App {
     resume: ResumeStore,
     /// Saved position for the current disc, offered until playback starts.
     pending_resume: Option<(usize, u64)>,
+    mpris_rx: Option<Receiver<MprisCmd>>,
+    mpris_now: std::sync::Arc<std::sync::Mutex<NowPlaying>>,
     pub show_help: bool,
     status: Option<(String, Instant)>,
     pub frames: u64,
@@ -94,6 +105,15 @@ impl App {
         let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
+
+        let mpris_now = std::sync::Arc::new(std::sync::Mutex::new(NowPlaying::default()));
+        let mpris_rx = if cfg.mpris {
+            let (tx, rx) = channel();
+            mpris::spawn(player.shared.clone(), mpris_now.clone(), tx);
+            Some(rx)
+        } else {
+            None
+        };
 
         let mut app = Self {
             device,
@@ -118,6 +138,8 @@ impl App {
             last_seek: None,
             resume: ResumeStore::load(),
             pending_resume: None,
+            mpris_rx,
+            mpris_now,
             show_help: false,
             status: None,
             frames: 0,
@@ -137,6 +159,7 @@ impl App {
                 last_poll = Instant::now();
             }
             self.drain_events();
+            self.update_mpris_now();
             self.viz.update(&self.player.shared);
             terminal.draw(|f| ui::draw(f, &mut self))?;
             if event::poll(Duration::from_millis(33))? {
@@ -301,9 +324,10 @@ impl App {
         } else {
             meta::spawn_lookup(disc.clone(), self.meta_tx.clone());
         }
-        self.pending_resume = self.resume.get(&disc.disc_id).filter(|&(i, _)| {
-            disc.tracks.get(i).is_some_and(|t| !t.is_data)
-        });
+        self.pending_resume = self
+            .resume
+            .get(&disc.disc_id)
+            .filter(|&(i, _)| disc.tracks.get(i).is_some_and(|t| !t.is_data));
         if let Some((i, frames)) = self.pending_resume {
             self.selected = i;
             self.set_status(format!(
@@ -337,6 +361,103 @@ impl App {
                     self.meta = Some(m);
                 }
                 MetaEvent::Failed(e) => self.set_status(format!("no metadata: {e}")),
+            }
+        }
+        while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.on_mpris(cmd);
+        }
+    }
+
+    fn on_mpris(&mut self, cmd: MprisCmd) {
+        match cmd {
+            MprisCmd::PlayPause => self.toggle_play(),
+            MprisCmd::Play => match self.player.shared.state() {
+                State::Paused => self.player.send(Cmd::TogglePause),
+                State::Stopped => self.toggle_play(),
+                State::Playing => {}
+            },
+            MprisCmd::Pause => {
+                if self.player.shared.state() == State::Playing {
+                    self.player.send(Cmd::TogglePause);
+                }
+            }
+            MprisCmd::Stop => {
+                self.save_resume(true);
+                self.stop();
+            }
+            MprisCmd::Next => self.next_track(),
+            MprisCmd::Previous => self.prev_track(),
+            MprisCmd::SeekFrames(df) => self.seek_rel_frames(df),
+            MprisCmd::SetPosition {
+                track_number,
+                frames,
+            } => {
+                if let Some(cur) = self.current {
+                    if self.track_number(cur) as u32 == track_number {
+                        let max = self
+                            .disc
+                            .as_ref()
+                            .and_then(|d| d.tracks.get(cur))
+                            .map(|t| t.total_frames().saturating_sub(FRAMES_PER_SECTOR))
+                            .unwrap_or(0);
+                        self.play_index_at(cur, frames.min(max));
+                    }
+                }
+            }
+            MprisCmd::SetVolume(v) => {
+                let pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+                self.player.shared.volume.store(pct, Relaxed);
+            }
+            MprisCmd::SetShuffle(on) => {
+                if self.shuffle != on {
+                    self.shuffle = on;
+                    self.rebuild_order();
+                }
+            }
+            MprisCmd::SetLoop(s) => {
+                self.repeat = match s.as_str() {
+                    "Track" => Repeat::Track,
+                    "Playlist" => Repeat::Disc,
+                    _ => Repeat::Off,
+                };
+            }
+            MprisCmd::Quit => self.should_quit = true,
+            MprisCmd::Unavailable(e) => self.set_status(format!("mpris off: {e}")),
+        }
+    }
+
+    /// Keep the MPRIS metadata snapshot in sync (cheap compare-and-set).
+    fn update_mpris_now(&mut self) {
+        if self.mpris_rx.is_none() {
+            return;
+        }
+        let snap = match self.current {
+            Some(i) => {
+                let (artist, album, _) = self.album_line();
+                NowPlaying {
+                    title: self.track_title(i),
+                    artist: self.track_artist(i).unwrap_or(artist),
+                    album,
+                    length_secs: self
+                        .disc
+                        .as_ref()
+                        .and_then(|d| d.tracks.get(i))
+                        .map(|t| t.duration_secs())
+                        .unwrap_or(0),
+                    track_number: Some(self.track_number(i) as u32),
+                    shuffle: self.shuffle,
+                    loop_status: self.repeat.mpris_label().to_string(),
+                }
+            }
+            None => NowPlaying {
+                shuffle: self.shuffle,
+                loop_status: self.repeat.mpris_label().to_string(),
+                ..Default::default()
+            },
+        };
+        if let Ok(mut now) = self.mpris_now.lock() {
+            if *now != snap {
+                *now = snap;
             }
         }
     }
@@ -470,6 +591,10 @@ impl App {
     }
 
     fn seek(&mut self, dsecs: i64) {
+        self.seek_rel_frames(dsecs * SRC_RATE as i64);
+    }
+
+    fn seek_rel_frames(&mut self, dframes: i64) {
         let Some((d, i)) = self.disc.as_ref().zip(self.current) else {
             return;
         };
@@ -478,8 +603,7 @@ impl App {
             Some((at, frames)) if at.elapsed() < Duration::from_millis(400) => frames as i64,
             _ => self.player.shared.pos_frames() as i64,
         };
-        let target = (pos + dsecs * SRC_RATE as i64)
-            .clamp(0, (total - FRAMES_PER_SECTOR as i64).max(0)) as u64;
+        let target = (pos + dframes).clamp(0, (total - FRAMES_PER_SECTOR as i64).max(0)) as u64;
         let was_paused = self.player.shared.state() == State::Paused;
         self.play_index_at(i, target);
         self.last_seek = Some((Instant::now(), target));
@@ -489,8 +613,8 @@ impl App {
         let secs = target / SRC_RATE as u64;
         self.set_status(format!(
             "{} {}s → {}",
-            if dsecs < 0 { "«" } else { "»" },
-            dsecs.abs(),
+            if dframes < 0 { "«" } else { "»" },
+            dframes.abs() / SRC_RATE as i64,
             ui::fmt_time(secs)
         ));
     }

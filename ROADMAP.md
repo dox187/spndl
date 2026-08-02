@@ -8,14 +8,17 @@ they add per unit of effort; within a tier, items are independent.
 - **Hardware validation** — smoke-test the real-drive paths (TOC read,
   cdparanoia streaming, eject/close, disc-change detection) once a drive is
   attached; fix whatever falls out. Everything below assumes this baseline.
+  *(Waiting on the target machine's disc drive.)*
 - **CD-Text** — many discs carry artist/title data on the disc itself
   (READ TOC/PMA/ATIP with format 0101b via SG_IO). Gives instant, offline
   metadata before any network lookup; MusicBrainz then only fills gaps.
-- **MPRIS (D-Bus)** — makes spndl a first-class desktop player: media keys,
-  `playerctl`, KDE/GNOME OSDs, sway bars. Small crate (`zbus`), big payoff.
-- **Resume per disc** — remember last track/position keyed by disc ID
-  (alongside the metadata cache) and offer to resume on re-insert.
-- **CI** — GitHub Actions running fmt + clippy + tests on push.
+- ~~**MPRIS (D-Bus)**~~ — done: `org.mpris.MediaPlayer2.spndl`, full Player
+  interface (transport, seek, SetPosition, volume, shuffle/loop, metadata,
+  PropertiesChanged). `mpris = false` in config to disable.
+- ~~**Resume per disc**~~ — done: saved to `~/.cache/spndl/resume.json`,
+  offered with `c` on re-insert, cleared when a disc plays through.
+- ~~**CI**~~ — done: GitHub Actions (fmt, clippy -D warnings, tests,
+  release build).
 
 ## Next (bigger features)
 

@@ -30,6 +30,10 @@ spndl -d /dev/sr1
   "Track N". The UI never blocks on the network.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
+- **MPRIS**: media keys, `playerctl`, desktop widgets and anything else on
+  the D-Bus session bus can control spndl (disable with `mpris = false`).
+- **Resume**: position is remembered per disc; re-insert one and press `c`
+  to pick up where you stopped.
 
 ## Keys
 
@@ -43,6 +47,7 @@ spndl -d /dev/sr1
 | `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` | volume | `q` | quit |
+| `c` | resume saved position | | |
 
 ## Requirements
 
@@ -66,6 +71,7 @@ device = "/dev/sr0"
 theme = "hifi"          # loose match: "amber", "vaporwave", "nord", ...
 volume = 80             # 0-100
 visualizer = "spectrum" # spectrum | vu | scope | discman
+mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
 ```
 
 ## User themes
