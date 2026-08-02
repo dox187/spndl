@@ -1,0 +1,599 @@
+//! Application state and event loop: keybindings, drive polling, track
+//! sequencing (shuffle/repeat), and glue between the backend, player and UI.
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use rand::seq::SliceRandom;
+use ratatui::widgets::ListState;
+use ratatui::DefaultTerminal;
+
+use crate::cd::drive::CdDrive;
+use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
+use crate::config::Config;
+use crate::demo::{self, DemoBackend};
+use crate::meta::{self, DiscMeta, MetaEvent};
+use crate::player::{Cmd, PlaySpec, Player, State, SRC_RATE};
+use crate::theme::{self, Theme};
+use crate::ui;
+use crate::ui::viz::{NowInfo, VizKind, VizState};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repeat {
+    Off,
+    Track,
+    Disc,
+}
+
+impl Repeat {
+    pub fn next(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::Track,
+            Repeat::Track => Repeat::Disc,
+            Repeat::Disc => Repeat::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Repeat::Off => "off",
+            Repeat::Track => "track",
+            Repeat::Disc => "disc",
+        }
+    }
+}
+
+pub struct App {
+    pub device: String,
+    pub demo: bool,
+    backend: Box<dyn DiscBackend>,
+    pub drive_state: DriveState,
+    pub disc: Option<DiscInfo>,
+    pub meta: Option<DiscMeta>,
+    meta_tx: Sender<MetaEvent>,
+    meta_rx: Receiver<MetaEvent>,
+    pub player: Player,
+    pub themes: Vec<Theme>,
+    pub theme_idx: usize,
+    pub viz: VizState,
+    pub selected: usize,
+    pub list_state: ListState,
+    /// Index (into disc.tracks) of the loaded/playing track.
+    pub current: Option<usize>,
+    pub shuffle: bool,
+    /// Play order over audio track indices (shuffled when shuffle is on).
+    order: Vec<usize>,
+    pub repeat: Repeat,
+    /// Digits typed for a direct track jump.
+    pub jump: String,
+    /// Target of a just-issued seek, so rapid seeks accumulate instead of all
+    /// computing from the same not-yet-updated position.
+    last_seek: Option<(Instant, u64)>,
+    pub show_help: bool,
+    status: Option<(String, Instant)>,
+    pub frames: u64,
+    should_quit: bool,
+}
+
+impl App {
+    pub fn new(cfg: Config, device: String, demo: bool) -> Self {
+        let backend: Box<dyn DiscBackend> = if demo {
+            Box::new(DemoBackend::new())
+        } else {
+            Box::new(CdDrive::new(device.clone()))
+        };
+        let themes = theme::all_themes();
+        let theme_idx = theme::find_theme(&themes, &cfg.theme).unwrap_or(0);
+        let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
+        let player = Player::spawn(cfg.volume.min(100));
+        let (meta_tx, meta_rx) = channel();
+
+        let mut app = Self {
+            device,
+            demo,
+            backend,
+            drive_state: DriveState::NoDisc,
+            disc: None,
+            meta: None,
+            meta_tx,
+            meta_rx,
+            player,
+            themes,
+            theme_idx,
+            viz: VizState::new(viz_kind),
+            selected: 0,
+            list_state: ListState::default(),
+            current: None,
+            shuffle: false,
+            order: Vec::new(),
+            repeat: Repeat::Off,
+            jump: String::new(),
+            last_seek: None,
+            show_help: false,
+            status: None,
+            frames: 0,
+            should_quit: false,
+        };
+        if !demo && !cdparanoia_available() {
+            app.set_status("⚠ cdparanoia not found — install it to play real discs");
+        }
+        app
+    }
+
+    pub fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
+        let mut last_poll = Instant::now() - Duration::from_secs(2);
+        while !self.should_quit {
+            if last_poll.elapsed() >= Duration::from_secs(1) {
+                self.poll_drive();
+                last_poll = Instant::now();
+            }
+            self.drain_events();
+            self.viz.update(&self.player.shared);
+            terminal.draw(|f| ui::draw(f, &mut self))?;
+            if event::poll(Duration::from_millis(33))? {
+                loop {
+                    match event::read()? {
+                        Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                        _ => {}
+                    }
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+            }
+        }
+        self.player.send(Cmd::Stop);
+        Ok(())
+    }
+
+    // -- state the UI reads ------------------------------------------------
+
+    pub fn theme(&self) -> &Theme {
+        &self.themes[self.theme_idx]
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.player.shared.volume.load(Relaxed)
+    }
+
+    pub fn status_text(&self) -> Option<&str> {
+        match &self.status {
+            Some((msg, at)) if at.elapsed() < Duration::from_secs(4) => Some(msg),
+            _ => None,
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        let mut msg = msg.into();
+        if msg.chars().count() > 70 {
+            msg = msg.chars().take(69).collect::<String>() + "…";
+        }
+        self.status = Some((msg, Instant::now()));
+    }
+
+    pub fn track_number(&self, i: usize) -> u8 {
+        self.disc
+            .as_ref()
+            .and_then(|d| d.tracks.get(i))
+            .map(|t| t.number)
+            .unwrap_or(0)
+    }
+
+    /// Metadata track lists cover audio tracks only, in disc order.
+    fn meta_index(&self, i: usize) -> Option<usize> {
+        let d = self.disc.as_ref()?;
+        d.audio_indices().iter().position(|&x| x == i)
+    }
+
+    pub fn track_title(&self, i: usize) -> String {
+        if let (Some(m), Some(mi)) = (&self.meta, self.meta_index(i)) {
+            if let Some(t) = m.tracks.get(mi) {
+                return t.title.clone();
+            }
+        }
+        format!("Track {:02}", self.track_number(i))
+    }
+
+    pub fn track_artist(&self, i: usize) -> Option<String> {
+        let mi = self.meta_index(i)?;
+        self.meta.as_ref()?.tracks.get(mi)?.artist.clone()
+    }
+
+    pub fn album_line(&self) -> (String, String, Option<String>) {
+        match &self.meta {
+            Some(m) => (m.artist.clone(), m.album.clone(), m.year.clone()),
+            None => {
+                let looking = !self.demo && self.disc.is_some();
+                (
+                    "Unknown Artist".into(),
+                    if looking {
+                        "Audio CD  (looking up…)".into()
+                    } else {
+                        "Audio CD".into()
+                    },
+                    None,
+                )
+            }
+        }
+    }
+
+    /// (elapsed, total) seconds of the current track.
+    pub fn track_times(&self) -> (u64, u64) {
+        let Some((d, i)) = self.disc.as_ref().zip(self.current) else {
+            return (0, 0);
+        };
+        let total = d.tracks[i].duration_secs();
+        let elapsed = (self.player.shared.pos_secs() as u64).min(total);
+        (elapsed, total)
+    }
+
+    pub fn disc_times(&self) -> (u64, u64) {
+        let Some(d) = self.disc.as_ref() else { return (0, 0) };
+        let (elapsed, _) = self.track_times();
+        let before = self.current.map(|i| d.secs_before(i)).unwrap_or(0);
+        (before + elapsed, d.total_secs())
+    }
+
+    pub fn now_info(&self) -> NowInfo {
+        let state = self.player.shared.state();
+        NowInfo {
+            playing: state != State::Stopped,
+            paused: state == State::Paused,
+            track_no: self.current.map(|i| self.track_number(i)),
+            elapsed_secs: self.track_times().0,
+            volume: self.volume(),
+        }
+    }
+
+    // -- drive & background events ----------------------------------------
+
+    fn poll_drive(&mut self) {
+        let st = self.backend.poll();
+        let new_disc = st.disc().cloned();
+        let changed = match (&self.disc, &new_disc) {
+            (Some(a), Some(b)) => a.disc_id != b.disc_id,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            match new_disc {
+                Some(d) => self.on_new_disc(d),
+                None => self.on_disc_gone(),
+            }
+        }
+        self.drive_state = st;
+    }
+
+    fn on_new_disc(&mut self, disc: DiscInfo) {
+        self.player.send(Cmd::Stop);
+        self.current = None;
+        self.selected = disc.audio_indices().first().copied().unwrap_or(0);
+        self.meta = None;
+        self.set_status(format!(
+            "disc: {} tracks · {}",
+            disc.audio_indices().len(),
+            ui::fmt_time(disc.total_secs())
+        ));
+        if self.demo {
+            self.meta = Some(demo::metadata());
+        } else {
+            meta::spawn_lookup(disc.clone(), self.meta_tx.clone());
+        }
+        self.disc = Some(disc);
+        self.rebuild_order();
+    }
+
+    fn on_disc_gone(&mut self) {
+        self.player.send(Cmd::Stop);
+        self.disc = None;
+        self.meta = None;
+        self.current = None;
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.player.events.try_recv() {
+            match ev {
+                crate::player::PlayerEvent::TrackEnded => self.on_track_ended(),
+                crate::player::PlayerEvent::Error(e) => self.set_status(format!("⚠ {e}")),
+            }
+        }
+        while let Ok(ev) = self.meta_rx.try_recv() {
+            match ev {
+                MetaEvent::Loaded(m) => {
+                    self.set_status(format!("{} — {}  [{}]", m.artist, m.album, m.source));
+                    self.meta = Some(m);
+                }
+                MetaEvent::Failed(e) => self.set_status(format!("no metadata: {e}")),
+            }
+        }
+    }
+
+    // -- sequencing --------------------------------------------------------
+
+    fn rebuild_order(&mut self) {
+        self.order = self
+            .disc
+            .as_ref()
+            .map(|d| d.audio_indices())
+            .unwrap_or_default();
+        if self.shuffle {
+            self.order.shuffle(&mut rand::thread_rng());
+        }
+    }
+
+    fn next_in_order(&self, cur: usize, wrap: bool) -> Option<usize> {
+        let pos = self.order.iter().position(|&i| i == cur)?;
+        if pos + 1 < self.order.len() {
+            Some(self.order[pos + 1])
+        } else if wrap {
+            self.order.first().copied()
+        } else {
+            None
+        }
+    }
+
+    fn prev_in_order(&self, cur: usize) -> Option<usize> {
+        let pos = self.order.iter().position(|&i| i == cur)?;
+        if pos > 0 {
+            Some(self.order[pos - 1])
+        } else {
+            self.order.last().copied()
+        }
+    }
+
+    fn on_track_ended(&mut self) {
+        let Some(cur) = self.current else { return };
+        match self.repeat {
+            Repeat::Track => self.play_index(cur),
+            rep => match self.next_in_order(cur, rep == Repeat::Disc) {
+                Some(next) => self.play_index(next),
+                None => {
+                    self.player.send(Cmd::Stop);
+                    self.current = None;
+                    self.set_status("end of disc");
+                }
+            },
+        }
+    }
+
+    // -- transport ---------------------------------------------------------
+
+    fn play_spec(&self, i: usize) -> Option<PlaySpec> {
+        let d = self.disc.as_ref()?;
+        let t = d.tracks.get(i)?;
+        if t.is_data {
+            return None;
+        }
+        Some(if self.demo {
+            PlaySpec::Demo {
+                seed: i as u64,
+                total_frames: t.total_frames(),
+            }
+        } else {
+            PlaySpec::Cd {
+                device: self.device.clone(),
+                track: t.number,
+            }
+        })
+    }
+
+    fn play_index(&mut self, i: usize) {
+        self.last_seek = None;
+        self.play_index_at(i, 0);
+    }
+
+    fn play_index_at(&mut self, i: usize, start_frame: u64) {
+        let Some(spec) = self.play_spec(i) else {
+            self.set_status("that's a data track");
+            return;
+        };
+        self.player.send(Cmd::Play {
+            spec,
+            track_index: i,
+            start_frame,
+        });
+        self.current = Some(i);
+        self.selected = i;
+    }
+
+    fn toggle_play(&mut self) {
+        match self.current {
+            Some(_) => self.player.send(Cmd::TogglePause),
+            None => self.play_index(self.selected),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.player.send(Cmd::Stop);
+        self.current = None;
+    }
+
+    fn next_track(&mut self) {
+        match self.current {
+            Some(cur) => {
+                if let Some(n) = self.next_in_order(cur, true) {
+                    self.play_index(n);
+                }
+            }
+            None => self.select_move(1),
+        }
+    }
+
+    fn prev_track(&mut self) {
+        match self.current {
+            Some(cur) => {
+                if self.player.shared.pos_secs() > 3.0 {
+                    self.play_index_at(cur, 0);
+                } else if let Some(p) = self.prev_in_order(cur) {
+                    self.play_index(p);
+                }
+            }
+            None => self.select_move(-1),
+        }
+    }
+
+    fn seek(&mut self, dsecs: i64) {
+        let Some((d, i)) = self.disc.as_ref().zip(self.current) else {
+            return;
+        };
+        let total = d.tracks[i].total_frames() as i64;
+        let pos = match self.last_seek {
+            Some((at, frames)) if at.elapsed() < Duration::from_millis(400) => frames as i64,
+            _ => self.player.shared.pos_frames() as i64,
+        };
+        let target = (pos + dsecs * SRC_RATE as i64)
+            .clamp(0, (total - FRAMES_PER_SECTOR as i64).max(0)) as u64;
+        let was_paused = self.player.shared.state() == State::Paused;
+        self.play_index_at(i, target);
+        self.last_seek = Some((Instant::now(), target));
+        if was_paused {
+            self.player.send(Cmd::TogglePause);
+        }
+        let secs = target / SRC_RATE as u64;
+        self.set_status(format!(
+            "{} {}s → {}",
+            if dsecs < 0 { "«" } else { "»" },
+            dsecs.abs(),
+            ui::fmt_time(secs)
+        ));
+    }
+
+    fn add_volume(&mut self, delta: i16) {
+        let v = (self.volume() as i16 + delta).clamp(0, 100) as u8;
+        self.player.shared.volume.store(v, Relaxed);
+        self.set_status(format!("volume {v}%"));
+    }
+
+    fn select_move(&mut self, delta: i64) {
+        let Some(d) = self.disc.as_ref() else { return };
+        let n = d.tracks.len() as i64;
+        if n == 0 {
+            return;
+        }
+        self.selected = ((self.selected as i64 + delta).rem_euclid(n)) as usize;
+    }
+
+    fn jump_to_typed(&mut self) {
+        let Ok(no) = self.jump.parse::<u8>() else {
+            self.jump.clear();
+            return;
+        };
+        self.jump.clear();
+        let idx = self
+            .disc
+            .as_ref()
+            .and_then(|d| d.tracks.iter().position(|t| t.number == no && !t.is_data));
+        match idx {
+            Some(i) => self.play_index(i),
+            None => self.set_status(format!("no track {no}")),
+        }
+    }
+
+    fn eject(&mut self) {
+        let result = match &self.drive_state {
+            DriveState::TrayOpen => {
+                let r = self.backend.close_tray();
+                if r.is_ok() {
+                    self.set_status("closing tray…");
+                }
+                r
+            }
+            DriveState::NoDrive => {
+                self.set_status("no drive to eject");
+                Ok(())
+            }
+            _ => {
+                self.stop();
+                let r = self.backend.eject();
+                if r.is_ok() {
+                    self.set_status("ejected");
+                }
+                r
+            }
+        };
+        if let Err(e) = result {
+            self.set_status(format!("⚠ eject: {e:#}"));
+        }
+    }
+
+    // -- input -------------------------------------------------------------
+
+    fn on_key(&mut self, key: KeyEvent) {
+        if self.show_help
+            && !(key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.show_help = false;
+            return;
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true
+            }
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Esc => {
+                self.jump.clear();
+                self.status = None;
+            }
+            KeyCode::Char(c @ '0'..='9') => {
+                if self.jump.len() < 2 {
+                    self.jump.push(c);
+                } else {
+                    self.jump = c.to_string();
+                }
+            }
+            KeyCode::Enter => {
+                if self.jump.is_empty() {
+                    self.play_index(self.selected);
+                } else {
+                    self.jump_to_typed();
+                }
+            }
+            KeyCode::Char(' ') => self.toggle_play(),
+            KeyCode::Char('x') => self.stop(),
+            KeyCode::Up | KeyCode::Char('k') => self.select_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.select_move(1),
+            KeyCode::Char('n') => self.next_track(),
+            KeyCode::Char('p') => self.prev_track(),
+            KeyCode::Left => self.seek(if shift { -30 } else { -5 }),
+            KeyCode::Right => self.seek(if shift { 30 } else { 5 }),
+            KeyCode::Char('<') | KeyCode::Char(',') => self.seek(-30),
+            KeyCode::Char('>') | KeyCode::Char('.') => self.seek(30),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.add_volume(5),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.add_volume(-5),
+            KeyCode::Char('s') => {
+                self.shuffle = !self.shuffle;
+                self.rebuild_order();
+                self.set_status(if self.shuffle { "shuffle on" } else { "shuffle off" });
+            }
+            KeyCode::Char('r') => {
+                self.repeat = self.repeat.next();
+                self.set_status(format!("repeat: {}", self.repeat.label()));
+            }
+            KeyCode::Char('t') => {
+                self.theme_idx = (self.theme_idx + 1) % self.themes.len();
+                let name = self.theme().name.clone();
+                self.set_status(format!("theme: {name}"));
+            }
+            KeyCode::Char('v') => {
+                self.viz.kind = self.viz.kind.next();
+                self.set_status(format!("visualizer: {}", self.viz.kind.name()));
+            }
+            KeyCode::Char('e') => self.eject(),
+            _ => {}
+        }
+    }
+}
+
+fn cdparanoia_available() -> bool {
+    std::process::Command::new("cdparanoia")
+        .arg("-V")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}

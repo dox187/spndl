@@ -1,0 +1,186 @@
+//! Real CD drive backend: Linux cdrom ioctls on /dev/sr* via the nix crate.
+//!
+//! Ioctl numbers and structs are from <linux/cdrom.h>. These are used for the
+//! TOC, drive status and tray control only — audio data itself comes from
+//! cdparanoia (see player::source).
+
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+
+use anyhow::{Context, Result};
+use nix::libc;
+use nix::{ioctl_none_bad, ioctl_readwrite_bad, ioctl_write_int_bad};
+
+use super::{discid, DiscBackend, DiscInfo, DriveState, TrackInfo};
+
+const CDS_NO_DISC: i32 = 1;
+const CDS_TRAY_OPEN: i32 = 2;
+const CDS_DRIVE_NOT_READY: i32 = 3;
+const CDS_DISC_OK: i32 = 4;
+/// CDSL_CURRENT: operate on the currently loaded slot.
+const CDSL_CURRENT: libc::c_int = libc::c_int::MAX;
+const CDROM_LEADOUT: u8 = 0xAA;
+const CDROM_LBA: u8 = 0x01;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CdromTocHdr {
+    trk0: u8,
+    trk1: u8,
+}
+
+/// struct cdrom_tocentry with the addr union collapsed to the LBA arm
+/// (same size/alignment: the union is {msf: 3 x u8, lba: i32}).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CdromTocEntry {
+    track: u8,
+    /// C bitfield `adr:4, ctrl:4` — adr is the low nibble on little-endian.
+    adr_ctrl: u8,
+    format: u8,
+    lba: i32,
+    datamode: u8,
+}
+
+ioctl_readwrite_bad!(cdrom_read_tochdr, 0x5305, CdromTocHdr);
+ioctl_readwrite_bad!(cdrom_read_tocentry, 0x5306, CdromTocEntry);
+ioctl_none_bad!(cdrom_eject, 0x5309);
+ioctl_none_bad!(cdrom_closetray, 0x5319);
+ioctl_write_int_bad!(cdrom_drive_status, 0x5326);
+
+pub struct CdDrive {
+    device: String,
+    cached: Option<DiscInfo>,
+}
+
+impl CdDrive {
+    pub fn new(device: String) -> Self {
+        Self { device, cached: None }
+    }
+
+    fn open(&self) -> std::io::Result<File> {
+        // O_NONBLOCK lets us open the device with no disc loaded.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&self.device)
+    }
+}
+
+impl DiscBackend for CdDrive {
+    fn poll(&mut self) -> DriveState {
+        let file = match self.open() {
+            Ok(f) => f,
+            Err(e) => {
+                self.cached = None;
+                return match e.kind() {
+                    std::io::ErrorKind::NotFound => DriveState::NoDrive,
+                    std::io::ErrorKind::PermissionDenied => DriveState::Error(format!(
+                        "no permission to read {} (add yourself to the 'optical' group?)",
+                        self.device
+                    )),
+                    _ => match e.raw_os_error() {
+                        Some(libc::ENOMEDIUM) => DriveState::NoDisc,
+                        _ => DriveState::NoDrive,
+                    },
+                };
+            }
+        };
+        let fd = file.as_raw_fd();
+        let status = unsafe { cdrom_drive_status(fd, CDSL_CURRENT) }.unwrap_or(-1);
+        match status {
+            CDS_DISC_OK => {
+                if let Some(d) = &self.cached {
+                    return DriveState::Disc(d.clone());
+                }
+                match read_toc(fd) {
+                    Ok(d) => {
+                        self.cached = Some(d.clone());
+                        DriveState::Disc(d)
+                    }
+                    // Disc present but TOC unreadable yet: likely still spinning up.
+                    Err(_) => DriveState::NotReady,
+                }
+            }
+            CDS_TRAY_OPEN => {
+                self.cached = None;
+                DriveState::TrayOpen
+            }
+            CDS_DRIVE_NOT_READY => DriveState::NotReady,
+            CDS_NO_DISC => {
+                self.cached = None;
+                DriveState::NoDisc
+            }
+            // CDS_NO_INFO or ioctl failure: report as no disc rather than crash.
+            _ => {
+                self.cached = None;
+                DriveState::NoDisc
+            }
+        }
+    }
+
+    fn eject(&mut self) -> Result<()> {
+        let file = self.open().with_context(|| format!("open {}", self.device))?;
+        self.cached = None;
+        unsafe { cdrom_eject(file.as_raw_fd()) }.context("CDROMEJECT ioctl")?;
+        Ok(())
+    }
+
+    fn close_tray(&mut self) -> Result<()> {
+        let file = self.open().with_context(|| format!("open {}", self.device))?;
+        unsafe { cdrom_closetray(file.as_raw_fd()) }.context("CDROMCLOSETRAY ioctl")?;
+        Ok(())
+    }
+}
+
+fn read_entry(fd: libc::c_int, track: u8) -> Result<CdromTocEntry> {
+    let mut e = CdromTocEntry {
+        track,
+        format: CDROM_LBA,
+        ..Default::default()
+    };
+    unsafe { cdrom_read_tocentry(fd, &mut e) }
+        .with_context(|| format!("CDROMREADTOCENTRY track {track}"))?;
+    Ok(e)
+}
+
+fn read_toc(fd: libc::c_int) -> Result<DiscInfo> {
+    let mut hdr = CdromTocHdr::default();
+    unsafe { cdrom_read_tochdr(fd, &mut hdr) }.context("CDROMREADTOCHDR")?;
+
+    let mut entries = Vec::new();
+    for t in hdr.trk0..=hdr.trk1 {
+        entries.push(read_entry(fd, t)?);
+    }
+    let lead_out = read_entry(fd, CDROM_LEADOUT)?;
+    let lead_out_lba = lead_out.lba.max(0) as u32;
+
+    let mut tracks = Vec::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        let start = e.lba.max(0) as u32;
+        let end = entries
+            .get(i + 1)
+            .map(|n| n.lba.max(0) as u32)
+            .unwrap_or(lead_out_lba);
+        // ctrl is the high nibble; bit 0x04 marks a data track.
+        let is_data = (e.adr_ctrl >> 4) & 0x04 != 0;
+        tracks.push(TrackInfo {
+            number: e.track,
+            start_lba: start,
+            sectors: end.saturating_sub(start),
+            is_data,
+        });
+    }
+
+    let lbas: Vec<u32> = tracks.iter().map(|t| t.start_lba).collect();
+    let disc_id = discid::musicbrainz_disc_id(hdr.trk0, hdr.trk1, lead_out_lba, &lbas);
+    let cddb_id = discid::cddb_disc_id(&lbas, lead_out_lba);
+
+    Ok(DiscInfo {
+        tracks,
+        lead_out_lba,
+        disc_id,
+        cddb_id,
+    })
+}

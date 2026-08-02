@@ -1,0 +1,8 @@
+# Example user theme. Copy into ~/.config/spndl/themes/ and cycle to it with `t`.
+name = "Solar"
+bg = "#001b26"
+fg = "#93a1a1"
+accent = "#b58900"
+dim = "#586e75"
+border = "#268bd2"
+gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900", "#fdf6e3"]
