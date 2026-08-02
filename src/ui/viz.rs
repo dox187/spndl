@@ -204,12 +204,7 @@ impl VizState {
             let p = (self.peaks[b] * h as f32).round() as usize;
             if p > full && p <= h {
                 let y = area.y + (h - p) as u16;
-                buf.set_string(
-                    x,
-                    y,
-                    "▔",
-                    Style::new().fg(theme.gradient_at(0.95)),
-                );
+                buf.set_string(x, y, "▔", Style::new().fg(theme.gradient_at(0.95)));
             }
         }
     }
@@ -267,7 +262,9 @@ impl VizState {
                 bar_x + peak,
                 y,
                 "▌",
-                Style::new().fg(theme.gradient_at(0.98)).add_modifier(Modifier::BOLD),
+                Style::new()
+                    .fg(theme.gradient_at(0.98))
+                    .add_modifier(Modifier::BOLD),
             );
             let db = if self.vu_level[ch] > 0.0 {
                 format!("{:>+5.1}", self.vu_level[ch] * 48.0 - 48.0)
@@ -340,7 +337,12 @@ impl VizState {
         let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
 
         // Body shell.
-        buf.set_string(bx, by, format!("╭{}╮", "─".repeat((bw - 2) as usize)), border);
+        buf.set_string(
+            bx,
+            by,
+            format!("╭{}╮", "─".repeat((bw - 2) as usize)),
+            border,
+        );
         for y in by + 1..by + bh - 1 {
             buf.set_string(bx, y, "│", border);
             buf.set_string(bx + bw - 1, y, "│", border);
@@ -382,13 +384,19 @@ impl VizState {
         let lcd_style = Style::new().fg(theme.bg).bg(theme.accent);
         buf.set_string(bx + 2, by + 2, &lcd, lcd_style);
         let vol_blocks = (info.volume as u16 + 10) / 20;
-        let vol: String = (0..5).map(|i| if i < vol_blocks { '▮' } else { '▯' }).collect();
+        let vol: String = (0..5)
+            .map(|i| if i < vol_blocks { '▮' } else { '▯' })
+            .collect();
         buf.set_string(bx + bw - 11, by + 2, format!("VOL {vol}"), dim);
 
         // Buttons down the right side.
         let btns = [
             "◀◀",
-            if info.playing && !info.paused { "▮▮" } else { "▶" },
+            if info.playing && !info.paused {
+                "▮▮"
+            } else {
+                "▶"
+            },
             "▶▶",
             "▲",
         ];
@@ -458,12 +466,20 @@ pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64,
                 let sheen = (ang - angle).rem_euclid(std::f64::consts::PI);
                 if playing && rim && !(0.30..=std::f64::consts::TAU - 0.30).contains(&idx) {
                     // Rotating index marker so the spin reads even without color.
-                    ("◆", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))
+                    (
+                        "◆",
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    )
                 } else if rim {
                     (sym, Style::new().fg(theme.dim))
                 } else if playing && !(0.28..=std::f64::consts::PI - 0.28).contains(&sheen) {
                     // Bright sheen wedge sweeping around.
-                    (sym, Style::new().fg(theme.gradient_at(1.0)).add_modifier(Modifier::BOLD))
+                    (
+                        sym,
+                        Style::new()
+                            .fg(theme.gradient_at(1.0))
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     // Iridescent shimmer that rotates with the disc.
                     let shimmer = ((ang * 3.0 + rr * 5.0 - angle).sin() * 0.5 + 0.5) as f32;

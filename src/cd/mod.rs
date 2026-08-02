@@ -54,7 +54,11 @@ impl DiscInfo {
     }
 
     pub fn total_secs(&self) -> u64 {
-        self.tracks.iter().filter(|t| !t.is_data).map(|t| t.duration_secs()).sum()
+        self.tracks
+            .iter()
+            .filter(|t| !t.is_data)
+            .map(|t| t.duration_secs())
+            .sum()
     }
 
     /// Seconds of disc audio before track `idx` (for the disc-elapsed readout).
@@ -103,9 +107,24 @@ mod tests {
     fn disc() -> DiscInfo {
         DiscInfo {
             tracks: vec![
-                TrackInfo { number: 1, start_lba: 0, sectors: 75 * 60, is_data: false },
-                TrackInfo { number: 2, start_lba: 75 * 60, sectors: 75 * 90, is_data: false },
-                TrackInfo { number: 3, start_lba: 75 * 150, sectors: 75 * 30, is_data: true },
+                TrackInfo {
+                    number: 1,
+                    start_lba: 0,
+                    sectors: 75 * 60,
+                    is_data: false,
+                },
+                TrackInfo {
+                    number: 2,
+                    start_lba: 75 * 60,
+                    sectors: 75 * 90,
+                    is_data: false,
+                },
+                TrackInfo {
+                    number: 3,
+                    start_lba: 75 * 150,
+                    sectors: 75 * 30,
+                    is_data: true,
+                },
             ],
             lead_out_lba: 75 * 180,
             disc_id: "x".into(),

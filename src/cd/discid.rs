@@ -34,8 +34,7 @@ pub fn musicbrainz_disc_id(first: u8, last: u8, lead_out_lba: u32, track_lbas: &
 /// RFC 4648 base64, with MusicBrainz's URL-safe substitutions:
 /// '+' -> '.', '/' -> '_', '=' -> '-'.
 fn b64_musicbrainz(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;

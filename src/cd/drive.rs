@@ -56,7 +56,10 @@ pub struct CdDrive {
 
 impl CdDrive {
     pub fn new(device: String) -> Self {
-        Self { device, cached: None }
+        Self {
+            device,
+            cached: None,
+        }
     }
 
     fn open(&self) -> std::io::Result<File> {
@@ -121,14 +124,18 @@ impl DiscBackend for CdDrive {
     }
 
     fn eject(&mut self) -> Result<()> {
-        let file = self.open().with_context(|| format!("open {}", self.device))?;
+        let file = self
+            .open()
+            .with_context(|| format!("open {}", self.device))?;
         self.cached = None;
         unsafe { cdrom_eject(file.as_raw_fd()) }.context("CDROMEJECT ioctl")?;
         Ok(())
     }
 
     fn close_tray(&mut self) -> Result<()> {
-        let file = self.open().with_context(|| format!("open {}", self.device))?;
+        let file = self
+            .open()
+            .with_context(|| format!("open {}", self.device))?;
         unsafe { cdrom_closetray(file.as_raw_fd()) }.context("CDROMCLOSETRAY ioctl")?;
         Ok(())
     }

@@ -111,7 +111,11 @@ impl AudioSource for ParanoiaSource {
 
         let frames = (self.pending.len() / 4).min(want_frames);
         if frames == 0 {
-            return if self.eof { Ok(Read::Eof) } else { Ok(Read::Data(0)) };
+            return if self.eof {
+                Ok(Read::Eof)
+            } else {
+                Ok(Read::Data(0))
+            };
         }
         for i in 0..frames {
             let b = &self.pending[i * 4..i * 4 + 4];

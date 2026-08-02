@@ -231,7 +231,9 @@ impl App {
     }
 
     pub fn disc_times(&self) -> (u64, u64) {
-        let Some(d) = self.disc.as_ref() else { return (0, 0) };
+        let Some(d) = self.disc.as_ref() else {
+            return (0, 0);
+        };
         let (elapsed, _) = self.track_times();
         let before = self.current.map(|i| d.secs_before(i)).unwrap_or(0);
         (before + elapsed, d.total_secs())
@@ -568,7 +570,11 @@ impl App {
             KeyCode::Char('s') => {
                 self.shuffle = !self.shuffle;
                 self.rebuild_order();
-                self.set_status(if self.shuffle { "shuffle on" } else { "shuffle off" });
+                self.set_status(if self.shuffle {
+                    "shuffle on"
+                } else {
+                    "shuffle off"
+                });
             }
             KeyCode::Char('r') => {
                 self.repeat = self.repeat.next();

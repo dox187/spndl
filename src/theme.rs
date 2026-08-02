@@ -151,7 +151,11 @@ pub fn parse_theme(toml_src: &str, fallback_name: &str) -> Option<Theme> {
     let bg = parse_hex(&tf.bg)?;
     let fg = parse_hex(&tf.fg)?;
     let accent = parse_hex(&tf.accent)?;
-    let dim = tf.dim.as_deref().and_then(parse_hex).unwrap_or(mix(bg, fg, 0.45));
+    let dim = tf
+        .dim
+        .as_deref()
+        .and_then(parse_hex)
+        .unwrap_or(mix(bg, fg, 0.45));
     let border = tf.border.as_deref().and_then(parse_hex).unwrap_or(accent);
     let gradient = match tf.gradient {
         Some(list) => {
@@ -268,7 +272,10 @@ gradient = ["#003322", "#00ff9f"]
     #[test]
     fn find_theme_loose() {
         let themes = builtins();
-        assert_eq!(find_theme(&themes, "hifi").map(|i| &themes[i].name as &str), Some("Hi-Fi Phosphor"));
+        assert_eq!(
+            find_theme(&themes, "hifi").map(|i| &themes[i].name as &str),
+            Some("Hi-Fi Phosphor")
+        );
         assert!(find_theme(&themes, "amber").is_some());
         assert!(find_theme(&themes, "no-such-theme").is_none());
     }

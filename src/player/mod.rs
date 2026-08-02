@@ -401,6 +401,9 @@ mod tests {
         let in_frames = input.len() / 2;
         let out_frames = out.len() / 2;
         let expect = in_frames as f64 * 48000.0 / 44100.0;
-        assert!((out_frames as f64 - expect).abs() < 8.0, "{out_frames} vs {expect}");
+        assert!(
+            (out_frames as f64 - expect).abs() < 8.0,
+            "{out_frames} vs {expect}"
+        );
     }
 }

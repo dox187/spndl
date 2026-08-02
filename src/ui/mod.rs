@@ -30,8 +30,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Block::new().style(Style::new().bg(theme.bg).fg(theme.fg)),
         area,
     );
-    let [main, status] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
     if app.disc.is_some() {
         draw_main(f, app, &theme, main);
@@ -91,7 +90,10 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     let (artist, album, year) = app.album_line();
     let mut head = vec![
-        Span::styled(artist, Style::new().fg(theme.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            artist,
+            Style::new().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" ── ", Style::new().fg(theme.dim)),
         Span::styled(album, Style::new().fg(theme.fg)),
     ];
@@ -114,7 +116,10 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 ),
             ];
             if let Some(ta) = app.track_artist(i) {
-                spans.push(Span::styled(format!("  · {ta}"), Style::new().fg(theme.dim)));
+                spans.push(Span::styled(
+                    format!("  · {ta}"),
+                    Style::new().fg(theme.dim),
+                ));
             }
             Line::from(spans)
         }
@@ -139,7 +144,10 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         let (sym, style) = if i < knob {
             ("━", Style::new().fg(theme.gradient_at(i as f32 / w as f32)))
         } else if i == knob && app.current.is_some() {
-            ("◉", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))
+            (
+                "◉",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )
         } else {
             ("─", Style::new().fg(theme.dim))
         };
@@ -157,7 +165,11 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Style::new().fg(theme.dim),
         ),
         Span::styled(
-            format!("   disc {} / {}", fmt_time(disc_elapsed), fmt_time(disc_total)),
+            format!(
+                "   disc {} / {}",
+                fmt_time(disc_elapsed),
+                fmt_time(disc_total)
+            ),
             Style::new().fg(theme.dim),
         ),
     ]);
@@ -171,11 +183,20 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     };
     let vol = app.volume();
     let vol_bar: String = (0..10)
-        .map(|i| if (i as u16) < (vol as u16 + 5) / 10 { '▮' } else { '▯' })
+        .map(|i| {
+            if (i as u16) < (vol as u16 + 5) / 10 {
+                '▮'
+            } else {
+                '▯'
+            }
+        })
         .collect();
     let mut flags = vec![
         Span::styled(state_glyph, Style::new().fg(theme.accent)),
-        Span::styled(format!("   vol {vol_bar} {vol:>3}%"), Style::new().fg(theme.fg)),
+        Span::styled(
+            format!("   vol {vol_bar} {vol:>3}%"),
+            Style::new().fg(theme.fg),
+        ),
     ];
     flags.push(Span::styled(
         format!("   ⇄ {}", if app.shuffle { "on" } else { "off" }),
@@ -238,18 +259,19 @@ fn draw_tracks(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 Span::styled(format!("{marker} "), base),
                 Span::styled(format!("{:>2} ", t.number), Style::new().fg(theme.dim)),
                 Span::styled(title, base),
-                Span::styled(format!("{} {dur}", " ".repeat(pad)), Style::new().fg(theme.dim)),
+                Span::styled(
+                    format!("{} {dur}", " ".repeat(pad)),
+                    Style::new().fg(theme.dim),
+                ),
             ]))
         })
         .collect();
-    let list = List::new(items)
-        .block(b)
-        .highlight_style(
-            Style::new()
-                .bg(theme.dim)
-                .fg(theme.bg)
-                .add_modifier(Modifier::BOLD),
-        );
+    let list = List::new(items).block(b).highlight_style(
+        Style::new()
+            .bg(theme.dim)
+            .fg(theme.bg)
+            .add_modifier(Modifier::BOLD),
+    );
     app.list_state.select(Some(app.selected));
     f.render_stateful_widget(list, area, &mut app.list_state);
 }
@@ -263,7 +285,10 @@ fn draw_empty(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     let (title, hint) = match &app.drive_state {
         DriveState::NoDrive => (
             "NO CD DRIVE FOUND".to_string(),
-            format!("looking for {} — connect a drive, or run `spndl --demo`", app.device),
+            format!(
+                "looking for {} — connect a drive, or run `spndl --demo`",
+                app.device
+            ),
         ),
         DriveState::TrayOpen => ("TRAY OPEN".into(), "press  e  to close the tray".into()),
         DriveState::NoDisc => ("INSERT AN AUDIO CD".into(), "waiting for a disc…".into()),
@@ -317,7 +342,10 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let left = Line::from(vec![
         Span::styled(
             " SPNDL ",
-            Style::new().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(theme.bg)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "  ␣ play   n/p track   ←/→ seek   v viz   t theme   ? keys",
@@ -383,11 +411,16 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
     }
     lines.push(Line::default());
     lines.push(
-        Line::from(Span::styled("press any key to close", Style::new().fg(theme.dim)))
-            .alignment(Alignment::Center),
+        Line::from(Span::styled(
+            "press any key to close",
+            Style::new().fg(theme.dim),
+        ))
+        .alignment(Alignment::Center),
     );
     f.render_widget(
-        Paragraph::new(lines).block(b).style(Style::new().bg(theme.bg)),
+        Paragraph::new(lines)
+            .block(b)
+            .style(Style::new().bg(theme.bg)),
         popup,
     );
 }

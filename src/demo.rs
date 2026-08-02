@@ -173,8 +173,7 @@ pub fn sample(track: u64, frame: u64) -> (f32, f32) {
 
     // Hats: offbeat 8ths of enveloped noise.
     let eighth = beat * 2.0;
-    let henv = (-eighth.fract() * 22.0).exp()
-        * if (eighth as u64) % 2 == 1 { 1.0 } else { 0.28 };
+    let henv = (-eighth.fract() * 22.0).exp() * if (eighth as u64) % 2 == 1 { 1.0 } else { 0.28 };
     let hat = noise(frame) * 0.11 * henv * p.brightness;
 
     let l = soft(kick + bass + pad + arp_l + hat);

@@ -50,9 +50,19 @@ pub fn spawn_lookup(disc: DiscInfo, tx: Sender<MetaEvent>) {
 fn cache_path(disc_id: &str) -> Option<PathBuf> {
     let safe: String = disc_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    Some(dirs::cache_dir()?.join("spndl").join(format!("{safe}.json")))
+    Some(
+        dirs::cache_dir()?
+            .join("spndl")
+            .join(format!("{safe}.json")),
+    )
 }
 
 fn lookup(disc: &DiscInfo) -> Result<DiscMeta> {
@@ -64,9 +74,8 @@ fn lookup(disc: &DiscInfo) -> Result<DiscMeta> {
         }
     }
 
-    let meta = musicbrainz(disc).or_else(|e1| {
-        gnudb(disc).map_err(|e2| anyhow!("musicbrainz: {e1:#}; gnudb: {e2:#}"))
-    })?;
+    let meta = musicbrainz(disc)
+        .or_else(|e1| gnudb(disc).map_err(|e2| anyhow!("musicbrainz: {e1:#}; gnudb: {e2:#}")))?;
 
     if let Some(p) = cache_path(&disc.disc_id) {
         if let Some(dir) = p.parent() {
@@ -82,7 +91,11 @@ fn lookup(disc: &DiscInfo) -> Result<DiscMeta> {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
-        .user_agent(concat!("spndl/", env!("CARGO_PKG_VERSION"), " (terminal CD player)"))
+        .user_agent(concat!(
+            "spndl/",
+            env!("CARGO_PKG_VERSION"),
+            " (terminal CD player)"
+        ))
         .build()
 }
 
@@ -114,8 +127,12 @@ fn musicbrainz(disc: &DiscInfo) -> Result<DiscMeta> {
     );
     let v: serde_json::Value = agent().get(&url).call()?.into_json()?;
 
-    let releases = v["releases"].as_array().context("no releases in response")?;
-    let release = releases.first().context("disc id not found on MusicBrainz")?;
+    let releases = v["releases"]
+        .as_array()
+        .context("no releases in response")?;
+    let release = releases
+        .first()
+        .context("disc id not found on MusicBrainz")?;
 
     let album = release["title"].as_str().unwrap_or("Audio CD").to_string();
     let album_artist =
@@ -262,7 +279,10 @@ fn gnudb(disc: &DiscInfo) -> Result<DiscMeta> {
         year,
         tracks: titles
             .into_iter()
-            .map(|(_, title)| TrackMeta { title, artist: None })
+            .map(|(_, title)| TrackMeta {
+                title,
+                artist: None,
+            })
             .collect(),
         source: "gnudb".into(),
     })
