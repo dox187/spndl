@@ -2,6 +2,8 @@
 
 A flashy, full-featured audio-CD player for the terminal. Rust + ratatui.
 
+![spndl playing the demo disc: spectrum analyzer, visualizers, themes](assets/demo.gif)
+
 spndl rips audio straight off the disc with `cdparanoia` and plays the PCM
 stream itself through PipeWire/ALSA (via cpal) — no external player process.
 Owning the stream is what makes pause, seeking, software volume and the

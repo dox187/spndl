@@ -363,9 +363,10 @@ impl VizState {
         let dbb = "DBB◉";
         buf.set_string(bx + bw - 2 - dbb.len() as u16, by + 1, dbb, dim);
 
-        // LCD strip.
+        // LCD strip. (Geometric shapes only — U+23xx media symbols render as
+        // double-width emoji in many terminals and break the layout.)
         let state_glyph = if info.paused {
-            "⏸"
+            "▮▮"
         } else if info.playing {
             "▶"
         } else {
@@ -385,7 +386,12 @@ impl VizState {
         buf.set_string(bx + bw - 11, by + 2, format!("VOL {vol}"), dim);
 
         // Buttons down the right side.
-        let btns = ["⏮", if info.playing && !info.paused { "⏸" } else { "⏵" }, "⏭", "⏏"];
+        let btns = [
+            "◀◀",
+            if info.playing && !info.paused { "▮▮" } else { "▶" },
+            "▶▶",
+            "▲",
+        ];
         let btn_x = bx + bw - 6;
         let btn_y0 = by + 4;
         for (i, b) in btns.iter().enumerate() {
@@ -433,40 +439,36 @@ pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64,
             let nx = (x as f64 + 0.5 - cx) / xr;
             let ny = (y as f64 + 0.5 - cy) / yr;
             let rr = (nx * nx + ny * ny).sqrt();
-            if rr > 1.0 {
+            if rr > 0.97 {
                 continue;
             }
             let ang = ny.atan2(nx);
             let (sym, style) = if rr < 0.10 {
                 // Spindle hole.
                 (" ", Style::new())
-            } else if rr < 0.20 {
-                ("●", Style::new().fg(theme.dim))
-            } else if rr > 0.90 {
-                // Edge ring, with a rotating index marker so the spin reads
-                // even without color.
-                let d = (ang - angle).rem_euclid(std::f64::consts::TAU);
-                if playing && !(0.35..=std::f64::consts::TAU - 0.35).contains(&d) {
-                    ("◆", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))
-                } else {
-                    ("▒", Style::new().fg(theme.dim))
-                }
+            } else if rr < 0.22 {
+                ("·", Style::new().fg(theme.dim))
             } else {
                 // Circular "grain" from the local tangent direction.
                 let tangent = ang + std::f64::consts::FRAC_PI_2;
                 let q = ((tangent / std::f64::consts::PI * 4.0).rem_euclid(4.0)) as usize;
                 let sym = ["─", "╲", "│", "╱"][q % 4];
-                // Iridescent shimmer that rotates with the disc.
-                let shimmer = ((ang * 3.0 + rr * 5.0 - angle).sin() * 0.5 + 0.5) as f32;
-                let mut style = Style::new().fg(theme.gradient_at(shimmer * 0.85));
-                // Sheen wedge sweeping around.
-                let d = (ang - angle).rem_euclid(std::f64::consts::PI);
-                if playing && !(0.28..=std::f64::consts::PI - 0.28).contains(&d) {
-                    style = Style::new()
-                        .fg(theme.gradient_at(1.0))
-                        .add_modifier(Modifier::BOLD);
+                let rim = rr > 0.85;
+                let idx = (ang - angle).rem_euclid(std::f64::consts::TAU);
+                let sheen = (ang - angle).rem_euclid(std::f64::consts::PI);
+                if playing && rim && !(0.30..=std::f64::consts::TAU - 0.30).contains(&idx) {
+                    // Rotating index marker so the spin reads even without color.
+                    ("◆", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))
+                } else if rim {
+                    (sym, Style::new().fg(theme.dim))
+                } else if playing && !(0.28..=std::f64::consts::PI - 0.28).contains(&sheen) {
+                    // Bright sheen wedge sweeping around.
+                    (sym, Style::new().fg(theme.gradient_at(1.0)).add_modifier(Modifier::BOLD))
+                } else {
+                    // Iridescent shimmer that rotates with the disc.
+                    let shimmer = ((ang * 3.0 + rr * 5.0 - angle).sin() * 0.5 + 0.5) as f32;
+                    (sym, Style::new().fg(theme.gradient_at(shimmer * 0.85)))
                 }
-                (sym, style)
             };
             buf.set_string(x, y, sym, style);
         }

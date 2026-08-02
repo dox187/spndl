@@ -166,7 +166,7 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let state = app.player.shared.state();
     let state_glyph = match state {
         State::Playing => "▶ playing",
-        State::Paused => "⏸ paused",
+        State::Paused => "▮▮ paused",
         State::Stopped => "■ stopped",
     };
     let vol = app.volume();
@@ -356,7 +356,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         ("x", "stop", "t", "next theme"),
         ("n / p", "next / previous track", "v", "next visualizer"),
         ("↑ / ↓", "select track", "e", "eject / close tray"),
-        ("← / →", "seek ±5 s", "1-99⏎", "jump to track number"),
+        ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
         ("< / >", "seek ±30 s", "?", "toggle this help"),
         ("+ / -", "volume up / down", "q", "quit"),
     ];
