@@ -9,11 +9,24 @@ stream itself through PipeWire/ALSA (via cpal) — no external player process.
 Owning the stream is what makes pause, seeking, software volume and the
 sample-fed visualizers possible.
 
+## Install & run
+
+```sh
+git clone https://github.com/ghostfrogcherry/spndl
+cargo install --path spndl        # puts `spndl` in ~/.cargo/bin
+```
+
 ```
 spndl            # play CDs from /dev/sr0 (or `device` in config)
 spndl --demo     # no drive? full app with a built-in synthesized demo disc
 spndl -d /dev/sr1
 ```
+
+With no disc loaded it sits on a themed "insert an audio CD" screen and
+auto-detects the disc within a second of the tray closing. For real discs
+you need `cdparanoia` on `$PATH` and read access to the drive (usually the
+`optical` group — `sudo usermod -aG optical $USER`, then re-login). Press
+`?` inside the app for all the keys.
 
 ## Features
 
