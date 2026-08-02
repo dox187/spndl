@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, MetaEvent};
 use crate::player::{Cmd, PlaySpec, Player, State, SRC_RATE};
+use crate::resume::ResumeStore;
 use crate::theme::{self, Theme};
 use crate::ui;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
@@ -72,6 +73,9 @@ pub struct App {
     /// Target of a just-issued seek, so rapid seeks accumulate instead of all
     /// computing from the same not-yet-updated position.
     last_seek: Option<(Instant, u64)>,
+    resume: ResumeStore,
+    /// Saved position for the current disc, offered until playback starts.
+    pending_resume: Option<(usize, u64)>,
     pub show_help: bool,
     status: Option<(String, Instant)>,
     pub frames: u64,
@@ -112,6 +116,8 @@ impl App {
             repeat: Repeat::Off,
             jump: String::new(),
             last_seek: None,
+            resume: ResumeStore::load(),
+            pending_resume: None,
             show_help: false,
             status: None,
             frames: 0,
@@ -145,8 +151,18 @@ impl App {
                 }
             }
         }
+        self.save_resume(true);
         self.player.send(Cmd::Stop);
         Ok(())
+    }
+
+    fn save_resume(&mut self, force: bool) {
+        if let (Some(d), Some(cur)) = (self.disc.as_ref(), self.current) {
+            if self.player.shared.state() != State::Stopped {
+                let frames = self.player.shared.pos_frames();
+                self.resume.set(&d.disc_id.clone(), cur, frames, force);
+            }
+        }
     }
 
     // -- state the UI reads ------------------------------------------------
@@ -253,6 +269,7 @@ impl App {
     // -- drive & background events ----------------------------------------
 
     fn poll_drive(&mut self) {
+        self.save_resume(false);
         let st = self.backend.poll();
         let new_disc = st.disc().cloned();
         let changed = match (&self.disc, &new_disc) {
@@ -283,6 +300,17 @@ impl App {
             self.meta = Some(demo::metadata());
         } else {
             meta::spawn_lookup(disc.clone(), self.meta_tx.clone());
+        }
+        self.pending_resume = self.resume.get(&disc.disc_id).filter(|&(i, _)| {
+            disc.tracks.get(i).is_some_and(|t| !t.is_data)
+        });
+        if let Some((i, frames)) = self.pending_resume {
+            self.selected = i;
+            self.set_status(format!(
+                "c: resume track {} @ {}",
+                disc.tracks[i].number,
+                ui::fmt_time(frames / SRC_RATE as u64)
+            ));
         }
         self.disc = Some(disc);
         self.rebuild_order();
@@ -355,6 +383,9 @@ impl App {
                 None => {
                     self.player.send(Cmd::Stop);
                     self.current = None;
+                    if let Some(d) = &self.disc {
+                        self.resume.remove(&d.disc_id.clone());
+                    }
                     self.set_status("end of disc");
                 }
             },
@@ -392,6 +423,7 @@ impl App {
             self.set_status("that's a data track");
             return;
         };
+        self.pending_resume = None;
         self.player.send(Cmd::Play {
             spec,
             track_index: i,
@@ -508,6 +540,7 @@ impl App {
                 Ok(())
             }
             _ => {
+                self.save_resume(true);
                 self.stop();
                 let r = self.backend.eject();
                 if r.is_ok() {
@@ -556,7 +589,21 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => self.toggle_play(),
-            KeyCode::Char('x') => self.stop(),
+            KeyCode::Char('c') => {
+                if let Some((i, frames)) = self.pending_resume.take() {
+                    let max = self
+                        .disc
+                        .as_ref()
+                        .and_then(|d| d.tracks.get(i))
+                        .map(|t| t.total_frames().saturating_sub(FRAMES_PER_SECTOR))
+                        .unwrap_or(0);
+                    self.play_index_at(i, frames.min(max));
+                }
+            }
+            KeyCode::Char('x') => {
+                self.save_resume(true);
+                self.stop();
+            }
             KeyCode::Up | KeyCode::Char('k') => self.select_move(-1),
             KeyCode::Down | KeyCode::Char('j') => self.select_move(1),
             KeyCode::Char('n') => self.next_track(),

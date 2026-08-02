@@ -4,6 +4,7 @@ mod config;
 mod demo;
 mod meta;
 mod player;
+mod resume;
 mod theme;
 mod ui;
 

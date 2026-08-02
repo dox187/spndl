@@ -387,6 +387,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
         ("< / >", "seek ±30 s", "?", "toggle this help"),
         ("+ / -", "volume up / down", "q", "quit"),
+        ("c", "resume saved position", "", ""),
     ];
     let w = 62.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
