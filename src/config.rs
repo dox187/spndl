@@ -15,6 +15,8 @@ pub struct Config {
     pub visualizer: String,
     /// Serve the MPRIS D-Bus interface (media keys, playerctl).
     pub mpris: bool,
+    /// Where rips land ("~/" is expanded).
+    pub rip_dir: String,
 }
 
 impl Default for Config {
@@ -25,11 +27,21 @@ impl Default for Config {
             volume: 80,
             visualizer: "spectrum".into(),
             mpris: true,
+            rip_dir: "~/Discs".into(),
         }
     }
 }
 
 impl Config {
+    pub fn rip_dir_path(&self) -> std::path::PathBuf {
+        if let Some(rest) = self.rip_dir.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                return home.join(rest);
+            }
+        }
+        std::path::PathBuf::from(&self.rip_dir)
+    }
+
     pub fn load() -> Self {
         let Some(dir) = dirs::config_dir() else {
             return Self::default();

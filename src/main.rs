@@ -6,13 +6,14 @@ mod meta;
 mod mpris;
 mod player;
 mod resume;
+mod rip;
 mod theme;
 mod ui;
 
 use anyhow::Result;
 
 const HELP: &str = "\
-spndl — a flashy CD player for the terminal
+spndl — a flashy CD player (and disc ripper) for the terminal
 
 USAGE:
     spndl [OPTIONS]

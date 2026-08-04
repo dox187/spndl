@@ -1,6 +1,7 @@
 # spndl
 
-A flashy, full-featured audio-CD player for the terminal. Rust + ratatui.
+A flashy, full-featured audio-CD player — and disc ripper — for the terminal.
+Rust + ratatui.
 
 ![spndl playing the demo disc: spectrum analyzer, visualizers, themes](assets/demo.gif)
 
@@ -47,6 +48,23 @@ you need `cdparanoia` on `$PATH` and read access to the drive (usually the
   the D-Bus session bus can control spndl (disable with `mpris = false`).
 - **Resume**: position is remembered per disc; re-insert one and press `c`
   to pick up where you stopped.
+- **Ripping** (`R`): spndl recognizes what's in the drive and offers the
+  right formats, with a live progress panel (speed / ETA / gradient gauge):
+  - *Audio CD* → tagged FLAC tracks (`cdparanoia` → `flac`), named from the
+    metadata lookup.
+  - *Game / software CD*, incl. mixed-mode PS1-era discs → raw **BIN+CUE**
+    via `cdrdao` (the format emulators want), or a plain **ISO**.
+  - *DVD-ROM* (PS2-era games, data DVDs) → **ISO** via `ddrescue` (falls
+    back to `dd`; ddrescue survives scratched discs and leaves a rescue map).
+  - *DVD-Video movies* → decrypted **VIDEO_TS** mirror via `dvdbackup` +
+    libdvdcss (plays anywhere, HandBrake-ready), or a raw ISO (CSS stays,
+    but mpv/VLC play those fine with libdvdcss installed).
+
+  Only `dd` is assumed; anything missing is shown greyed-out with the exact
+  package to install. Rips land in `~/Discs` (`rip_dir` in config). Insert a
+  data disc and spndl shows its label/size straight off the ISO 9660 header
+  with a "press R to rip" screen. Blu-ray (AACS) and heavily
+  copy-protected PC CDs are out of scope.
 
 ## Keys
 
@@ -60,13 +78,17 @@ you need `cdparanoia` on `$PATH` and read access to the drive (usually the
 | `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` | volume | `q` | quit |
-| `c` | resume saved position | | |
+| `c` | resume saved position | `R` | rip disc (audio / game / movie) |
+| `D` | demo: cycle disc type | | |
 
 ## Requirements
 
 - Linux, PipeWire (or plain ALSA) for output.
 - `cdparanoia` on `$PATH` for real discs (demo mode needs nothing).
 - Read access to the drive (`/dev/sr0`), usually the `optical` group.
+- For ripping, whichever tools you want: `flac` (audio), `ddrescue` (better
+  ISOs), `cdrdao` (BIN/CUE), `dvdbackup` + `libdvdcss` (movies). On Arch:
+  `sudo pacman -S flac ddrescue cdrdao dvdbackup libdvdcss`.
 
 ## Build
 
@@ -85,6 +107,7 @@ theme = "hifi"          # loose match: "amber", "vaporwave", "nord", ...
 volume = 80             # 0-100
 visualizer = "spectrum" # spectrum | vu | scope | discman
 mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
+rip_dir = "~/Discs"     # where rips land
 ```
 
 ## User themes
@@ -107,8 +130,10 @@ colors the visualizers low→high. Invalid files are skipped silently.
 ## Status / testing notes
 
 Developed and verified end-to-end in `--demo` mode (playback through
-PipeWire, all keys, visualizers, themes, empty states). The hardware paths —
-real TOC reads via the CDROM ioctls, `cdparanoia` capture, eject/close —
-follow the documented kernel interfaces but have **not yet been smoke-tested
-against a physical drive**; if anything misbehaves when a drive is attached,
-that's the first place to look.
+PipeWire, all keys, visualizers, themes, empty states; audio rips produce
+real tagged FLACs through the actual encoder pipeline, data-disc rips are
+simulated). The hardware paths — real TOC reads and disc-type detection via
+the CDROM ioctls, `cdparanoia` capture, the external ripper tools,
+eject/close — follow the documented kernel/tool interfaces but have **not
+yet been smoke-tested against a physical drive**; if anything misbehaves
+when a drive is attached, that's the first place to look.

@@ -3,7 +3,9 @@
 
 use std::f64::consts::TAU;
 
-use crate::cd::{DiscBackend, DiscInfo, DriveState, TrackInfo, SECTORS_PER_SECOND};
+use crate::cd::{
+    DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, SECTORS_PER_SECOND,
+};
 use crate::meta::{DiscMeta, TrackMeta};
 
 pub const DEMO_DISC_ID: &str = "demo";
@@ -58,9 +60,18 @@ pub fn metadata() -> DiscMeta {
     }
 }
 
+/// Fake data discs so the rip panel is demoable too (cycle with `D`).
+const DEMO_DATA: &[(DataKind, &str, u64)] = &[
+    (DataKind::DataCd, "STARFALL_ARCADE", 681_574_400),
+    (DataKind::DvdVideo, "POLYCHROME_THE_MOVIE", 7_346_913_280),
+    (DataKind::Dvd, "STARFALL_ARCADE_2_DISC1", 4_182_441_984),
+];
+
 /// Demo drive backend; eject "opens the tray" so the empty states can be seen too.
 pub struct DemoBackend {
     tray_open: bool,
+    /// 0 = the audio disc, 1.. = DEMO_DATA discs.
+    kind: usize,
     disc: DiscInfo,
 }
 
@@ -68,6 +79,7 @@ impl DemoBackend {
     pub fn new() -> Self {
         Self {
             tray_open: false,
+            kind: 0,
             disc: disc_info(),
         }
     }
@@ -76,9 +88,18 @@ impl DemoBackend {
 impl DiscBackend for DemoBackend {
     fn poll(&mut self) -> DriveState {
         if self.tray_open {
-            DriveState::TrayOpen
-        } else {
-            DriveState::Disc(self.disc.clone())
+            return DriveState::TrayOpen;
+        }
+        match self.kind {
+            0 => DriveState::Disc(self.disc.clone()),
+            k => {
+                let (kind, label, size_bytes) = DEMO_DATA[k - 1];
+                DriveState::Data(DataDisc {
+                    kind,
+                    label: label.into(),
+                    size_bytes,
+                })
+            }
         }
     }
 
@@ -90,6 +111,11 @@ impl DiscBackend for DemoBackend {
     fn close_tray(&mut self) -> anyhow::Result<()> {
         self.tray_open = false;
         Ok(())
+    }
+
+    fn demo_cycle(&mut self) {
+        self.kind = (self.kind + 1) % (DEMO_DATA.len() + 1);
+        self.tray_open = false;
     }
 }
 

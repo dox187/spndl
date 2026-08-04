@@ -19,6 +19,7 @@ use crate::meta::{self, DiscMeta, MetaEvent};
 use crate::mpris::{self, MprisCmd, NowPlaying};
 use crate::player::{Cmd, PlaySpec, Player, State, SRC_RATE};
 use crate::resume::ResumeStore;
+use crate::rip;
 use crate::theme::{self, Theme};
 use crate::ui;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
@@ -56,6 +57,16 @@ impl Repeat {
     }
 }
 
+/// The rip overlay: choosing a method, or watching a running job.
+pub struct RipPanel {
+    pub target: rip::RipTarget,
+    pub methods: Vec<rip::MethodEntry>,
+    pub sel: usize,
+    pub job: Option<rip::RipJob>,
+    /// First esc while running arms this; the second actually cancels.
+    pub confirm_cancel: bool,
+}
+
 pub struct App {
     pub device: String,
     pub demo: bool,
@@ -87,6 +98,8 @@ pub struct App {
     pending_resume: Option<(usize, u64)>,
     mpris_rx: Option<Receiver<MprisCmd>>,
     mpris_now: std::sync::Arc<std::sync::Mutex<NowPlaying>>,
+    pub rip: Option<RipPanel>,
+    rip_dir: std::path::PathBuf,
     pub show_help: bool,
     status: Option<(String, Instant)>,
     pub frames: u64,
@@ -140,6 +153,8 @@ impl App {
             pending_resume: None,
             mpris_rx,
             mpris_now,
+            rip: None,
+            rip_dir: cfg.rip_dir_path(),
             show_help: false,
             status: None,
             frames: 0,
@@ -154,7 +169,8 @@ impl App {
     pub fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_poll = Instant::now() - Duration::from_secs(2);
         while !self.should_quit {
-            if last_poll.elapsed() >= Duration::from_secs(1) {
+            // Don't poke the drive with ioctls while a rip has it busy.
+            if !self.rip_running() && last_poll.elapsed() >= Duration::from_secs(1) {
                 self.poll_drive();
                 last_poll = Instant::now();
             }
@@ -175,8 +191,18 @@ impl App {
             }
         }
         self.save_resume(true);
+        if let Some(job) = self.rip.as_ref().and_then(|r| r.job.as_ref()) {
+            job.cancel();
+        }
         self.player.send(Cmd::Stop);
         Ok(())
+    }
+
+    fn rip_running(&self) -> bool {
+        self.rip
+            .as_ref()
+            .and_then(|r| r.job.as_ref())
+            .is_some_and(|j| !j.finished())
     }
 
     fn save_resume(&mut self, force: bool) {
@@ -345,6 +371,10 @@ impl App {
         self.disc = None;
         self.meta = None;
         self.current = None;
+        // A rip panel still choosing a method has lost its disc.
+        if !self.rip_running() {
+            self.rip = None;
+        }
     }
 
     fn drain_events(&mut self) {
@@ -687,6 +717,10 @@ impl App {
             self.show_help = false;
             return;
         }
+        if self.rip.is_some() {
+            self.on_rip_key(key);
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -761,7 +795,138 @@ impl App {
                 self.set_status(format!("visualizer: {}", self.viz.kind.name()));
             }
             KeyCode::Char('e') => self.eject(),
+            KeyCode::Char('R') => self.open_rip(),
+            KeyCode::Char('D') if self.demo => {
+                self.backend.demo_cycle();
+                self.set_status("demo: swapping disc…");
+            }
             _ => {}
+        }
+    }
+
+    // -- ripping -----------------------------------------------------------
+
+    fn open_rip(&mut self) {
+        let target = if let Some(d) = &self.disc {
+            Some(rip::RipTarget::AudioCd {
+                device: self.device.clone(),
+                disc: d.clone(),
+                meta: self.meta.clone(),
+                demo: self.demo,
+            })
+        } else if let DriveState::Data(info) = &self.drive_state {
+            Some(rip::RipTarget::Data {
+                device: self.device.clone(),
+                info: info.clone(),
+                demo: self.demo,
+            })
+        } else {
+            None
+        };
+        match target {
+            Some(target) => {
+                let methods = rip::methods_for(&target);
+                self.rip = Some(RipPanel {
+                    target,
+                    methods,
+                    sel: 0,
+                    job: None,
+                    confirm_cancel: false,
+                });
+            }
+            None => self.set_status("nothing in the drive to rip"),
+        }
+    }
+
+    fn on_rip_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if let Some(job) = self.rip.as_ref().and_then(|r| r.job.as_ref()) {
+                job.cancel();
+            }
+            self.should_quit = true;
+            return;
+        }
+        enum Act {
+            None,
+            Close,
+            Start(rip::Method),
+            Status(String),
+        }
+        let mut act = Act::None;
+        let Some(panel) = self.rip.as_mut() else {
+            return;
+        };
+        let running = panel.job.as_ref().map(|j| !j.finished());
+        match running {
+            // Choosing a method.
+            None => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    panel.sel = panel.sel.checked_sub(1).unwrap_or(panel.methods.len() - 1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    panel.sel = (panel.sel + 1) % panel.methods.len();
+                }
+                KeyCode::Enter => {
+                    let entry = &panel.methods[panel.sel];
+                    act = match &entry.missing {
+                        Some(msg) => Act::Status(format!("⚠ {msg}")),
+                        None => Act::Start(entry.method),
+                    };
+                }
+                KeyCode::Esc | KeyCode::Char('R') | KeyCode::Char('q') => act = Act::Close,
+                _ => {}
+            },
+            // A job is running: only esc-esc (cancel) means anything.
+            Some(true) => match key.code {
+                KeyCode::Esc => {
+                    if panel.confirm_cancel {
+                        if let Some(job) = &panel.job {
+                            job.cancel();
+                        }
+                    } else {
+                        panel.confirm_cancel = true;
+                    }
+                }
+                _ => panel.confirm_cancel = false,
+            },
+            // Finished: any key closes, surfacing the outcome in the status line.
+            Some(false) => {
+                if let Some(out) = panel
+                    .job
+                    .as_ref()
+                    .and_then(|j| j.progress.lock().ok())
+                    .and_then(|p| p.outcome.clone())
+                {
+                    act = Act::Status(match out {
+                        Ok(msg) => format!("✓ {msg}"),
+                        Err(e) => format!("✗ rip: {e}"),
+                    });
+                } else {
+                    act = Act::Close;
+                }
+            }
+        }
+        match act {
+            Act::None => {}
+            Act::Close => self.rip = None,
+            Act::Status(msg) => {
+                // A status after a finished job also closes the panel.
+                if matches!(running, Some(false)) {
+                    self.rip = None;
+                }
+                self.set_status(msg);
+            }
+            Act::Start(method) => {
+                self.save_resume(true);
+                self.stop();
+                let panel = self.rip.as_mut().expect("panel");
+                panel.confirm_cancel = false;
+                panel.job = Some(rip::start(
+                    panel.target.clone(),
+                    method,
+                    self.rip_dir.clone(),
+                ));
+            }
         }
     }
 }

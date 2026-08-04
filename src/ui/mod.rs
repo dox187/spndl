@@ -9,9 +9,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, RipPanel};
 use crate::cd::DriveState;
 use crate::player::State;
+use crate::rip;
 use crate::theme::Theme;
 
 pub fn fmt_time(secs: u64) -> String {
@@ -38,6 +39,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_empty(f, app, &theme, main);
     }
     draw_status(f, app, &theme, status);
+    if let Some(panel) = &app.rip {
+        draw_rip(f, &theme, panel, main);
+    }
     if app.show_help {
         draw_help(f, &theme, area);
     }
@@ -291,9 +295,13 @@ fn draw_empty(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
             ),
         ),
         DriveState::TrayOpen => ("TRAY OPEN".into(), "press  e  to close the tray".into()),
-        DriveState::NoDisc => ("INSERT AN AUDIO CD".into(), "waiting for a disc…".into()),
+        DriveState::NoDisc => ("INSERT A DISC".into(), "waiting for a disc…".into()),
         DriveState::NotReady => (format!("{spinner} READING DISC"), "hold on…".into()),
         DriveState::Error(e) => ("DRIVE ERROR".into(), e.clone()),
+        DriveState::Data(d) => (
+            format!("{} · {}", d.kind.label(), d.label),
+            format!("{} — press  R  to rip it", rip::fmt_bytes(d.size_bytes)),
+        ),
         DriveState::Disc(_) => return,
     };
 
@@ -348,7 +356,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  ␣ play   n/p track   ←/→ seek   v viz   t theme   ? keys",
+            "  ␣ play   n/p track   R rip   v viz   t theme   ? keys",
             Style::new().fg(theme.dim),
         ),
     ]);
@@ -377,6 +385,166 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     );
 }
 
+fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect) {
+    let w = 72.min(area.width.saturating_sub(2));
+    let dim = Style::new().fg(theme.dim);
+    let strong = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+
+    // Shorten $HOME to ~ in destinations.
+    let tidy = |p: &str| -> String {
+        match dirs::home_dir() {
+            Some(h) => p.replacen(&h.display().to_string(), "~", 1),
+            None => p.to_string(),
+        }
+    };
+    let trim = |s: String, max: usize| -> String {
+        if s.chars().count() > max {
+            let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+            t.push('…');
+            t
+        } else {
+            s
+        }
+    };
+    let max = w.saturating_sub(2) as usize;
+
+    let mut lines: Vec<Line> = vec![Line::default()];
+    lines.push(Line::from(Span::styled(
+        trim(format!("  {}", panel.target.headline()), max),
+        Style::new().fg(theme.fg).add_modifier(Modifier::BOLD),
+    )));
+
+    let prog = panel.job.as_ref().and_then(|j| j.progress.lock().ok());
+    match prog {
+        None => {
+            // Method chooser.
+            lines.push(Line::default());
+            for (i, m) in panel.methods.iter().enumerate() {
+                let sel = i == panel.sel;
+                let marker = if sel { "▸ " } else { "  " };
+                let title_style = match (&m.missing, sel) {
+                    (Some(_), _) => dim,
+                    (None, true) => strong,
+                    (None, false) => Style::new().fg(theme.fg),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {marker}"), strong),
+                    Span::styled(m.title.clone(), title_style),
+                ]));
+                let detail = m
+                    .missing
+                    .clone()
+                    .map(|s| format!("⚠ {s}"))
+                    .unwrap_or_else(|| m.detail.clone());
+                lines.push(Line::from(Span::styled(
+                    trim(format!("      {detail}"), max),
+                    if m.missing.is_some() {
+                        Style::new().fg(theme.border)
+                    } else {
+                        dim
+                    },
+                )));
+            }
+            lines.push(Line::default());
+            lines.push(
+                Line::from(Span::styled("↑/↓ choose · enter start · esc close", dim))
+                    .alignment(Alignment::Center),
+            );
+        }
+        Some(p) => {
+            lines.push(Line::default());
+            match &p.outcome {
+                None => {
+                    lines.push(Line::from(Span::styled(
+                        trim(format!("  {}", p.phase), max),
+                        Style::new().fg(theme.fg),
+                    )));
+                    // Gradient gauge.
+                    let gw = (w as usize).saturating_sub(12).max(10);
+                    let ratio = if p.total > 0 {
+                        (p.done as f64 / p.total as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let filled = (gw as f64 * ratio).round() as usize;
+                    let mut spans = vec![Span::raw("  ")];
+                    for i in 0..gw {
+                        spans.push(if i < filled {
+                            Span::styled(
+                                "█",
+                                Style::new().fg(theme.gradient_at(i as f32 / gw as f32)),
+                            )
+                        } else {
+                            Span::styled("░", dim)
+                        });
+                    }
+                    spans.push(Span::styled(format!(" {:>3.0}%", ratio * 100.0), strong));
+                    lines.push(Line::from(spans));
+                    let eta = if p.speed > 1.0 && p.total > p.done {
+                        fmt_time(((p.total - p.done) as f64 / p.speed) as u64)
+                    } else {
+                        "--:--".into()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {} / {}   ·   {}/s   ·   {} elapsed   ·   eta {eta}",
+                            rip::fmt_bytes(p.done),
+                            rip::fmt_bytes(p.total),
+                            rip::fmt_bytes(p.speed as u64),
+                            fmt_time(p.started.elapsed().as_secs()),
+                        ),
+                        dim,
+                    )));
+                    lines.push(Line::default());
+                    lines.push(Line::from(Span::styled(
+                        trim(format!("  → {}", tidy(&p.dest)), max),
+                        dim,
+                    )));
+                    lines.push(Line::default());
+                    lines.push(
+                        Line::from(if panel.confirm_cancel {
+                            Span::styled("really cancel? esc again", strong)
+                        } else {
+                            Span::styled("esc cancel", dim)
+                        })
+                        .alignment(Alignment::Center),
+                    );
+                }
+                Some(out) => {
+                    let (glyph, msg, style) = match out {
+                        Ok(m) => ("✓", m.clone(), strong),
+                        Err(e) => ("✗", e.clone(), Style::new().fg(theme.border)),
+                    };
+                    lines.push(Line::from(Span::styled(
+                        trim(format!("  {glyph} {}", tidy(&msg)), max),
+                        style,
+                    )));
+                    lines.push(Line::default());
+                    lines.push(
+                        Line::from(Span::styled("any key to close", dim))
+                            .alignment(Alignment::Center),
+                    );
+                }
+            }
+        }
+    }
+
+    let h = (lines.len() as u16 + 3).min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block(theme, " ⭘ RIP DISC ".into()))
+            .style(Style::new().bg(theme.bg)),
+        popup,
+    );
+}
+
 fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
     const ROWS: &[(&str, &str, &str, &str)] = &[
         ("space", "play / pause", "s", "shuffle on/off"),
@@ -387,7 +555,13 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
         ("< / >", "seek ±30 s", "?", "toggle this help"),
         ("+ / -", "volume up / down", "q", "quit"),
-        ("c", "resume saved position", "", ""),
+        (
+            "c",
+            "resume saved position",
+            "R",
+            "rip disc (audio/game/movie)",
+        ),
+        ("D", "demo: cycle disc type", "", ""),
     ];
     let w = 62.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));

@@ -2,6 +2,7 @@
 
 pub mod discid;
 pub mod drive;
+pub mod iso;
 
 use anyhow::Result;
 
@@ -72,6 +73,35 @@ impl DiscInfo {
     }
 }
 
+/// What kind of non-audio disc is loaded (rippable, not playable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataKind {
+    /// Single-session data CD: PC game, software, photo CD…
+    DataCd,
+    /// Data DVD: DVD-ROM game, backup disc…
+    Dvd,
+    /// A movie: DVD with a VIDEO_TS directory.
+    DvdVideo,
+}
+
+impl DataKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DataKind::DataCd => "DATA CD",
+            DataKind::Dvd => "DVD-ROM",
+            DataKind::DvdVideo => "DVD-VIDEO",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataDisc {
+    pub kind: DataKind,
+    /// ISO 9660 volume label, or "UNTITLED".
+    pub label: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum DriveState {
     NoDrive,
@@ -82,6 +112,8 @@ pub enum DriveState {
     /// Device exists but can't be used (e.g. permissions).
     Error(String),
     Disc(DiscInfo),
+    /// A data disc (game / software / movie) — rip it with `R`.
+    Data(DataDisc),
 }
 
 impl DriveState {
@@ -98,6 +130,8 @@ pub trait DiscBackend: Send {
     fn poll(&mut self) -> DriveState;
     fn eject(&mut self) -> Result<()>;
     fn close_tray(&mut self) -> Result<()>;
+    /// Demo backend only: swap in the next fake disc type (audio → game CD → …).
+    fn demo_cycle(&mut self) {}
 }
 
 #[cfg(test)]

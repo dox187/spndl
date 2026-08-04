@@ -6,9 +6,14 @@ they add per unit of effort; within a tier, items are independent.
 ## Now (next up)
 
 - **Hardware validation** — smoke-test the real-drive paths (TOC read,
-  cdparanoia streaming, eject/close, disc-change detection) once a drive is
-  attached; fix whatever falls out. Everything below assumes this baseline.
+  disc-type detection, cdparanoia streaming, the rip tools, eject/close,
+  disc-change detection) once a drive is attached; fix whatever falls out.
+  Everything below assumes this baseline.
   *(Waiting on the target machine's disc drive.)*
+- ~~**Disc ripping**~~ — done: `R` opens a rip panel that matches the disc —
+  audio → tagged FLAC, game/data CD → BIN/CUE or ISO, DVD → ISO, DVD-Video →
+  decrypted VIDEO_TS (dvdbackup) or ISO — with progress/speed/ETA, esc-esc
+  cancel, and install hints for missing tools.
 - **CD-Text** — many discs carry artist/title data on the disc itself
   (READ TOC/PMA/ATIP with format 0101b via SG_IO). Gives instant, offline
   metadata before any network lookup; MusicBrainz then only fills gaps.
@@ -25,9 +30,9 @@ they add per unit of effort; within a tier, items are independent.
 - **Gapless playback** — prefetch the next track's first sectors into a
   second ring while the current one drains; crossfade as an option. Matters
   for live albums and DJ-mix discs.
-- **Rip-through-listen** — optionally keep what cdparanoia already streamed:
-  encode to FLAC/Opus with tags from the metadata layer. Playing a disc once
-  leaves you a tagged rip for free.
+- **Rip-through-listen** — optionally keep what cdparanoia already streamed
+  while *playing*: encode to FLAC/Opus on the fly so listening to a disc once
+  leaves a tagged rip for free (the `R` panel already covers deliberate rips).
 - **Album art in the terminal** — fetch from the Cover Art Archive by
   MusicBrainz release, render via kitty/sixel graphics where supported,
   half-block cells elsewhere; new pane or replaces the visualizer.
