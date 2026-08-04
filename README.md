@@ -3,7 +3,7 @@
 A flashy, full-featured audio-CD player — and disc ripper — for the terminal.
 Rust + ratatui.
 
-![spndl playing the demo disc: spectrum analyzer, visualizers, themes](assets/demo.gif)
+![spndl demo: visualizers and themes while playing, then ripping a game disc (with the ASCII platformer) and a DVD movie](assets/demo.gif)
 
 spndl rips audio straight off the disc with `cdparanoia` and plays the PCM
 stream itself through PipeWire/ALSA (via cpal) — no external player process.
@@ -59,6 +59,10 @@ you need `cdparanoia` on `$PATH` and read access to the drive (usually the
   - *DVD-Video movies* → decrypted **VIDEO_TS** mirror via `dvdbackup` +
     libdvdcss (plays anywhere, HandBrake-ready), or a raw ISO (CSS stays,
     but mpv/VLC play those fine with libdvdcss installed).
+
+  While a game disc rips, a tiny self-playing ASCII platformer runs above
+  the progress bar — procedurally generated terrain, coins, crates, water
+  gaps, all in the theme's gradient.
 
   Only `dd` is assumed; anything missing is shown greyed-out with the exact
   package to install. Rips land in `~/Discs` (`rip_dir` in config). Insert a

@@ -45,6 +45,16 @@ pub enum RipTarget {
 }
 
 impl RipTarget {
+    /// Game-ish discs get the platformer animation while ripping.
+    pub fn is_game(&self) -> bool {
+        match self {
+            RipTarget::AudioCd { disc, .. } => disc.tracks.iter().any(|t| t.is_data),
+            RipTarget::Data { info, .. } => {
+                matches!(info.kind, DataKind::DataCd | DataKind::Dvd)
+            }
+        }
+    }
+
     pub fn headline(&self) -> String {
         match self {
             RipTarget::AudioCd { disc, meta, .. } => {

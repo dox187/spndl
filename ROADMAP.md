@@ -13,7 +13,8 @@ they add per unit of effort; within a tier, items are independent.
 - ~~**Disc ripping**~~ — done: `R` opens a rip panel that matches the disc —
   audio → tagged FLAC, game/data CD → BIN/CUE or ISO, DVD → ISO, DVD-Video →
   decrypted VIDEO_TS (dvdbackup) or ISO — with progress/speed/ETA, esc-esc
-  cancel, and install hints for missing tools.
+  cancel, and install hints for missing tools. Game rips play a procedural
+  ASCII platformer in the panel while they run.
 - **CD-Text** — many discs carry artist/title data on the disc itself
   (READ TOC/PMA/ATIP with format 0101b via SG_IO). Gives instant, offline
   metadata before any network lookup; MusicBrainz then only fills gaps.

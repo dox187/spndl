@@ -1,6 +1,7 @@
 //! All rendering. The layout: now-playing + visualizer on the left, track list
 //! on the right, one status line at the bottom, overlays on top.
 
+pub mod platformer;
 pub mod viz;
 
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -40,7 +41,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_status(f, app, &theme, status);
     if let Some(panel) = &app.rip {
-        draw_rip(f, &theme, panel, main);
+        draw_rip(f, &theme, panel, main, app.frames);
     }
     if app.show_help {
         draw_help(f, &theme, area);
@@ -385,7 +386,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     );
 }
 
-fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect) {
+fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect, tick: u64) {
     let w = 72.min(area.width.saturating_sub(2));
     let dim = Style::new().fg(theme.dim);
     let strong = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
@@ -415,6 +416,7 @@ fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect) {
     )));
 
     let prog = panel.job.as_ref().and_then(|j| j.progress.lock().ok());
+    let mut scene_row: Option<u16> = None;
     match prog {
         None => {
             // Method chooser.
@@ -455,6 +457,13 @@ fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect) {
             lines.push(Line::default());
             match &p.outcome {
                 None => {
+                    // Game rips get a self-playing platformer to watch;
+                    // blank lines reserve its rows, drawn after the popup.
+                    if panel.target.is_game() {
+                        scene_row = Some(lines.len() as u16);
+                        lines.extend((0..platformer::HEIGHT).map(|_| Line::default()));
+                        lines.push(Line::default());
+                    }
                     lines.push(Line::from(Span::styled(
                         trim(format!("  {}", p.phase), max),
                         Style::new().fg(theme.fg),
@@ -543,6 +552,18 @@ fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect) {
             .style(Style::new().bg(theme.bg)),
         popup,
     );
+    if let Some(row) = scene_row {
+        let scene = Rect {
+            x: popup.x + 2,
+            y: popup.y + 1 + row,
+            width: popup.width.saturating_sub(4),
+            height: platformer::HEIGHT,
+        };
+        // Skip if the popup got height-clamped and the scene wouldn't fit.
+        if scene.y + scene.height < popup.y + popup.height {
+            platformer::draw(f.buffer_mut(), theme, scene, tick);
+        }
+    }
 }
 
 fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
