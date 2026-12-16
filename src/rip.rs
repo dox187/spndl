@@ -239,6 +239,25 @@ impl RipJob {
     }
 }
 
+#[cfg(test)]
+impl RipJob {
+    /// A job that never ran anything, for tests that only need `job.is_some()`.
+    pub fn idle_for_test() -> Self {
+        RipJob {
+            progress: Arc::new(Mutex::new(Progress {
+                phase: "test".into(),
+                done: 0,
+                total: 0,
+                speed: 0.0,
+                dest: String::new(),
+                started: Instant::now(),
+                outcome: None,
+            })),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 type Prog = Arc<Mutex<Progress>>;
 
 fn set(p: &Prog, f: impl FnOnce(&mut Progress)) {

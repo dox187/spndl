@@ -15,7 +15,7 @@ use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
 use crate::config::Config;
 use crate::demo::{self, DemoBackend};
-use crate::meta::{self, DiscMeta, MetaEvent, MetaState};
+use crate::meta::{self, DiscMeta, LookupError, MetaEvent, MetaState};
 use crate::mpris::{self, MprisCmd, NowPlaying};
 use crate::player::{Cmd, Paranoia, PlaySpec, Player, State, SRC_RATE};
 use crate::resume::ResumeStore;
@@ -76,6 +76,8 @@ pub struct App {
     pub meta: Option<DiscMeta>,
     /// Lookup state of the current disc (meaningful only while `disc` is Some).
     pub meta_state: MetaState,
+    /// Failed lookup tries since the last success / new disc / manual `m`.
+    meta_attempt: u32,
     meta_tx: Sender<MetaEvent>,
     meta_rx: Receiver<MetaEvent>,
     pub player: Player,
@@ -139,6 +141,7 @@ impl App {
             disc: None,
             meta: None,
             meta_state: MetaState::Looking,
+            meta_attempt: 0,
             meta_tx,
             meta_rx,
             player,
@@ -181,6 +184,7 @@ impl App {
                 self.poll_drive();
                 last_poll = Instant::now();
             }
+            self.tick_meta();
             self.drain_events();
             self.update_mpris_now();
             self.viz.update(&self.player.shared);
@@ -278,13 +282,16 @@ impl App {
         match &self.meta {
             Some(m) => (m.artist.clone(), m.album.clone(), m.year.clone()),
             None => {
-                let looking = !self.demo && self.disc.is_some();
+                let state_text = if !self.demo && self.disc.is_some() {
+                    meta_state_text(self.meta_state, Instant::now())
+                } else {
+                    None
+                };
                 (
                     "Unknown Artist".into(),
-                    if looking {
-                        "Audio CD  (looking up…)".into()
-                    } else {
-                        "Audio CD".into()
+                    match state_text {
+                        Some(t) => format!("Audio CD  ({t})"),
+                        None => "Audio CD".into(),
                     },
                     None,
                 )
@@ -347,6 +354,7 @@ impl App {
         self.current = None;
         self.selected = disc.audio_indices().first().copied().unwrap_or(0);
         self.meta = None;
+        self.meta_attempt = 0;
         self.set_status(format!(
             "disc: {} tracks · {}",
             disc.audio_indices().len(),
@@ -375,21 +383,89 @@ impl App {
     }
 
     /// Start a background lookup for `disc` and enter `MetaState::Looking`.
-    /// `skip_cache` is true for a manual retry (the `m` key).
-    /// STUB: the app.rs part adds the `m` key, the retry timer and the F7 filter.
+    /// `skip_cache` is true for a manual retry (the `m` key). The single entry
+    /// point for lookups: the `m` key and the retry timer both come through here.
     fn start_lookup(&mut self, disc: &DiscInfo, skip_cache: bool) {
         self.meta_state = MetaState::Looking;
         meta::spawn_lookup(disc.clone(), self.meta_tx.clone(), skip_cache);
     }
 
-    /// Hook called whenever metadata has just been applied to `self.meta`
-    /// (F8). Lyrics (L4) and cover (C7) requests will be added here later.
+    /// Extension point called right after fresh metadata has been applied to
+    /// `self.meta` (F8). The lyrics request (L4) and the cover request (C7)
+    /// will be added here later; keep it as the one place that reacts to
+    /// metadata arriving late.
     fn on_meta_applied(&mut self) {}
+
+    /// Retry timer: while the disc stays in the drive, re-run a failed lookup
+    /// once its back-off has elapsed. Cheap; called every loop iteration.
+    fn tick_meta(&mut self) {
+        if self.demo {
+            return;
+        }
+        let MetaState::Retrying { next_at, .. } = self.meta_state else {
+            return;
+        };
+        if Instant::now() < next_at {
+            return;
+        }
+        if let Some(disc) = self.disc.clone() {
+            self.start_lookup(&disc, false);
+        }
+    }
+
+    /// The `m` key: look the metadata up again, skipping the cache.
+    fn manual_lookup(&mut self) {
+        if self.demo {
+            self.set_status("demo: metadata is built in");
+            return;
+        }
+        let Some(disc) = self.disc.clone() else {
+            self.set_status("no audio disc to look up");
+            return;
+        };
+        self.meta_attempt = 0;
+        self.start_lookup(&disc, true);
+        self.set_status("looking up metadata…");
+    }
+
+    /// Apply a lookup result that belongs to the current disc.
+    fn apply_meta_event(&mut self, ev: MetaEvent) {
+        match ev {
+            MetaEvent::Loaded { meta: m, .. } => {
+                self.set_status(format!("{} — {}  [{}]", m.artist, m.album, m.source));
+                refresh_rip_meta(&mut self.rip, &m);
+                self.meta = Some(m);
+                self.meta_state = MetaState::Loaded;
+                self.meta_attempt = 0;
+                self.on_meta_applied();
+            }
+            MetaEvent::Failed { error, .. } => {
+                let (state, attempt) =
+                    state_after_failure(self.meta_attempt, &error, Instant::now());
+                self.meta_attempt = attempt;
+                // A failed manual refresh must not demote metadata we already have.
+                self.meta_state = if self.meta.is_some() {
+                    MetaState::Loaded
+                } else {
+                    state
+                };
+                self.set_status(match error {
+                    LookupError::NotFound(_) => "metadata: not found, m to retry",
+                    LookupError::Transport(_) if self.meta.is_some() => {
+                        "metadata: network error, keeping current"
+                    }
+                    LookupError::Transport(_) => "metadata: network error, retrying",
+                });
+            }
+        }
+    }
 
     fn on_disc_gone(&mut self) {
         self.player.send(Cmd::Stop);
         self.disc = None;
         self.meta = None;
+        self.meta_state = MetaState::Looking;
+        self.meta_attempt = 0;
         self.current = None;
         // A rip panel still choosing a method has lost its disc.
         if !self.rip_running() {
@@ -405,14 +481,9 @@ impl App {
             }
         }
         while let Ok(ev) = self.meta_rx.try_recv() {
-            match ev {
-                MetaEvent::Loaded { meta: m, .. } => {
-                    self.set_status(format!("{} — {}  [{}]", m.artist, m.album, m.source));
-                    self.meta = Some(m);
-                    self.meta_state = MetaState::Loaded;
-                    self.on_meta_applied();
-                }
-                MetaEvent::Failed { error, .. } => self.set_status(format!("no metadata: {error}")),
+            // An answer for another disc (or for no disc) changes nothing.
+            if accepts_meta_event(self.disc.as_ref().map(|d| d.disc_id.as_str()), &ev) {
+                self.apply_meta_event(ev);
             }
         }
         while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -753,6 +824,7 @@ impl App {
             }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('m') => self.manual_lookup(),
             KeyCode::Esc => {
                 self.jump.clear();
                 self.status = None;
@@ -956,6 +1028,55 @@ impl App {
     }
 }
 
+/// F7: an answer is applied only while the disc it was asked for is still
+/// the one in the drive.
+fn accepts_meta_event(current_disc_id: Option<&str>, ev: &MetaEvent) -> bool {
+    current_disc_id == Some(ev.disc_id())
+}
+
+/// Next lookup state after a failed try, given the number of failed tries so
+/// far. Transport errors back off via `meta::retry_delay`; NotFound is final.
+/// Returns the new state and the new failure counter.
+fn state_after_failure(prev_attempt: u32, error: &LookupError, now: Instant) -> (MetaState, u32) {
+    match error {
+        LookupError::NotFound(_) => (MetaState::NotFound, 0),
+        LookupError::Transport(_) => {
+            let attempt = prev_attempt.saturating_add(1);
+            (
+                MetaState::Retrying {
+                    attempt,
+                    next_at: now + meta::retry_delay(attempt),
+                },
+                attempt,
+            )
+        }
+    }
+}
+
+/// F9: the parenthesised text of the album line while no metadata is known.
+fn meta_state_text(state: MetaState, now: Instant) -> Option<String> {
+    match state {
+        MetaState::Looking => Some("looking up…".into()),
+        MetaState::Retrying { next_at, .. } => {
+            let left = next_at.saturating_duration_since(now);
+            let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            Some(format!("retrying in {} s…", secs.max(1)))
+        }
+        MetaState::NotFound => Some("not found, m to retry".into()),
+        MetaState::Loaded => None,
+    }
+}
+
+/// F8: late metadata also reaches an open rip panel, but only if its job has
+/// not started (a running job keeps the snapshot it was started with).
+fn refresh_rip_meta(rip: &mut Option<RipPanel>, new_meta: &DiscMeta) {
+    if let Some(panel) = rip.as_mut().filter(|p| p.job.is_none()) {
+        if let rip::RipTarget::AudioCd { meta, .. } = &mut panel.target {
+            *meta = Some(new_meta.clone());
+        }
+    }
+}
+
 fn cdparanoia_available() -> bool {
     std::process::Command::new("cdparanoia")
         .arg("-V")
@@ -963,4 +1084,178 @@ fn cdparanoia_available() -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cd::TrackInfo;
+
+    fn disc(id: &str) -> DiscInfo {
+        DiscInfo {
+            tracks: vec![TrackInfo {
+                number: 1,
+                start_lba: 0,
+                sectors: 7500,
+                is_data: false,
+            }],
+            lead_out_lba: 7500,
+            disc_id: id.into(),
+            cddb_id: 1,
+        }
+    }
+
+    fn meta(album: &str) -> DiscMeta {
+        DiscMeta {
+            artist: "Artist".into(),
+            album: album.into(),
+            year: None,
+            tracks: Vec::new(),
+            source: "musicbrainz".into(),
+        }
+    }
+
+    fn transport() -> LookupError {
+        LookupError::Transport("timeout".into())
+    }
+
+    fn panel(m: Option<DiscMeta>, job: Option<rip::RipJob>) -> RipPanel {
+        RipPanel {
+            target: rip::RipTarget::AudioCd {
+                device: "/dev/null".into(),
+                disc: disc("a"),
+                meta: m,
+                demo: true,
+            },
+            methods: Vec::new(),
+            sel: 0,
+            job,
+            confirm_cancel: false,
+        }
+    }
+
+    fn panel_meta(p: &RipPanel) -> Option<&DiscMeta> {
+        match &p.target {
+            rip::RipTarget::AudioCd { meta, .. } => meta.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn stale_answer_is_dropped() {
+        let ev = MetaEvent::Loaded {
+            disc_id: "old".into(),
+            meta: meta("Old"),
+        };
+        assert!(!accepts_meta_event(Some("new"), &ev));
+        assert!(!accepts_meta_event(None, &ev));
+        assert!(accepts_meta_event(Some("old"), &ev));
+        let failed = MetaEvent::Failed {
+            disc_id: "old".into(),
+            error: transport(),
+        };
+        assert!(!accepts_meta_event(Some("new"), &failed));
+        assert!(accepts_meta_event(Some("old"), &failed));
+    }
+
+    #[test]
+    fn transport_failures_back_off_then_load_resets() {
+        let now = Instant::now();
+        // Looking + Transport -> Retrying attempt 1 (3 s).
+        let (st, n) = state_after_failure(0, &transport(), now);
+        assert_eq!(n, 1);
+        assert_eq!(
+            st,
+            MetaState::Retrying {
+                attempt: 1,
+                next_at: now + Duration::from_secs(3)
+            }
+        );
+        // The next failure -> attempt 2 (10 s).
+        let (st, n) = state_after_failure(n, &transport(), now);
+        assert_eq!(n, 2);
+        assert_eq!(
+            st,
+            MetaState::Retrying {
+                attempt: 2,
+                next_at: now + Duration::from_secs(10)
+            }
+        );
+        // Later attempts settle at 60 s.
+        let (st, _) = state_after_failure(9, &transport(), now);
+        assert_eq!(
+            st,
+            MetaState::Retrying {
+                attempt: 10,
+                next_at: now + Duration::from_secs(60)
+            }
+        );
+    }
+
+    #[test]
+    fn not_found_is_final() {
+        let (st, n) = state_after_failure(2, &LookupError::NotFound("none".into()), Instant::now());
+        assert_eq!(st, MetaState::NotFound);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn rip_panel_target_refreshed_only_before_job_starts() {
+        let new = meta("New");
+        let mut open = Some(panel(None, None));
+        refresh_rip_meta(&mut open, &new);
+        let p = open.as_ref().unwrap();
+        assert_eq!(panel_meta(p).map(|m| m.album.as_str()), Some("New"));
+        assert!(p.target.headline().contains("Artist — New"));
+
+        let mut running = Some(panel(None, Some(rip::RipJob::idle_for_test())));
+        refresh_rip_meta(&mut running, &new);
+        assert!(panel_meta(running.as_ref().unwrap()).is_none());
+
+        let mut running = Some(panel(Some(meta("Old")), Some(rip::RipJob::idle_for_test())));
+        refresh_rip_meta(&mut running, &new);
+        assert_eq!(
+            panel_meta(running.as_ref().unwrap()).map(|m| m.album.as_str()),
+            Some("Old")
+        );
+
+        let mut none = None;
+        refresh_rip_meta(&mut none, &new);
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn state_text_per_state() {
+        let now = Instant::now();
+        assert_eq!(
+            meta_state_text(MetaState::Looking, now).as_deref(),
+            Some("looking up…")
+        );
+        assert_eq!(
+            meta_state_text(MetaState::NotFound, now).as_deref(),
+            Some("not found, m to retry")
+        );
+        assert_eq!(meta_state_text(MetaState::Loaded, now), None);
+        let retry = |secs_ms: u64| MetaState::Retrying {
+            attempt: 2,
+            next_at: now + Duration::from_millis(secs_ms),
+        };
+        assert_eq!(
+            meta_state_text(retry(10_000), now).as_deref(),
+            Some("retrying in 10 s…")
+        );
+        // Rounded up, never below 1 s, and no underflow once the time has passed.
+        assert_eq!(
+            meta_state_text(retry(9_100), now).as_deref(),
+            Some("retrying in 10 s…")
+        );
+        assert_eq!(
+            meta_state_text(retry(100), now).as_deref(),
+            Some("retrying in 1 s…")
+        );
+        assert_eq!(
+            meta_state_text(retry(0), now).as_deref(),
+            Some("retrying in 1 s…")
+        );
+    }
 }
