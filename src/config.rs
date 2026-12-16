@@ -17,6 +17,9 @@ pub struct Config {
     pub mpris: bool,
     /// Where rips land ("~/" is expanded).
     pub rip_dir: String,
+    /// Read verification while playing: "off" (direct drive reads) |
+    /// "overlap" (cdparanoia -Y) | "full" (cdparanoia). Rips always use full.
+    pub paranoia: String,
 }
 
 impl Default for Config {
@@ -28,6 +31,7 @@ impl Default for Config {
             visualizer: "spectrum".into(),
             mpris: true,
             rip_dir: "~/Discs".into(),
+            paranoia: "off".into(),
         }
     }
 }
@@ -67,5 +71,6 @@ mod tests {
         assert_eq!(c.volume, 55);
         assert_eq!(c.device, "/dev/sr0");
         assert_eq!(c.theme, "hifi");
+        assert_eq!(c.paranoia, "off");
     }
 }

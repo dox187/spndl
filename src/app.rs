@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, MetaEvent};
 use crate::mpris::{self, MprisCmd, NowPlaying};
-use crate::player::{Cmd, PlaySpec, Player, State, SRC_RATE};
+use crate::player::{Cmd, Paranoia, PlaySpec, Player, State, SRC_RATE};
 use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
@@ -100,6 +100,7 @@ pub struct App {
     mpris_now: std::sync::Arc<std::sync::Mutex<NowPlaying>>,
     pub rip: Option<RipPanel>,
     rip_dir: std::path::PathBuf,
+    paranoia: Paranoia,
     pub show_help: bool,
     status: Option<(String, Instant)>,
     pub frames: u64,
@@ -155,13 +156,16 @@ impl App {
             mpris_now,
             rip: None,
             rip_dir: cfg.rip_dir_path(),
+            paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
             show_help: false,
             status: None,
             frames: 0,
             should_quit: false,
         };
-        if !demo && !cdparanoia_available() {
-            app.set_status("⚠ cdparanoia not found — install it to play real discs");
+        // Plain playback reads the drive directly; only verified playback
+        // (paranoia = overlap/full) needs the external binary.
+        if !demo && app.paranoia.uses_cdparanoia() && !cdparanoia_available() {
+            app.set_status("⚠ cdparanoia not found — install it or set paranoia = \"off\"");
         }
         app
     }
@@ -560,6 +564,9 @@ impl App {
             PlaySpec::Cd {
                 device: self.device.clone(),
                 track: t.number,
+                start_lba: t.start_lba,
+                sectors: t.sectors,
+                paranoia: self.paranoia,
             }
         })
     }

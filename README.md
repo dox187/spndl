@@ -5,8 +5,9 @@ Rust + ratatui.
 
 ![spndl demo: visualizers and themes while playing, then ripping a game disc (with the ASCII platformer) and a DVD movie](assets/demo.gif)
 
-spndl rips audio straight off the disc with `cdparanoia` and plays the PCM
-stream itself through PipeWire/ALSA (via cpal) — no external player process.
+spndl reads audio straight off the disc (the kernel's raw CD-DA reads, the
+way a hardware player or fooyin does) and plays the PCM stream itself through
+PipeWire/ALSA (via cpal) — no external player process.
 Owning the stream is what makes pause, seeking, software volume and the
 sample-fed visualizers possible.
 
@@ -25,7 +26,7 @@ spndl -d /dev/sr1
 
 With no disc loaded it sits on a themed "insert an audio CD" screen and
 auto-detects the disc within a second of the tray closing. For real discs
-you need `cdparanoia` on `$PATH` and read access to the drive (usually the
+you need read access to the drive (usually the
 `optical` group — `sudo usermod -aG optical $USER`, then re-login). Press
 `?` inside the app for all the keys.
 
@@ -88,7 +89,8 @@ you need `cdparanoia` on `$PATH` and read access to the drive (usually the
 ## Requirements
 
 - Linux, PipeWire (or plain ALSA) for output.
-- `cdparanoia` on `$PATH` for real discs (demo mode needs nothing).
+- `cdparanoia` on `$PATH` for FLAC rips and for verified playback
+  (`paranoia = "overlap"`/`"full"`); plain playback needs nothing extra.
 - Read access to the drive (`/dev/sr0`), usually the `optical` group.
 - For ripping, whichever tools you want: `flac` (audio), `ddrescue` (better
   ISOs), `cdrdao` (BIN/CUE), `dvdbackup` + `libdvdcss` (movies). On Arch:
@@ -112,7 +114,15 @@ volume = 80             # 0-100
 visualizer = "spectrum" # spectrum | vu | scope | discman
 mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
 rip_dir = "~/Discs"     # where rips land
+paranoia = "off"        # playback read checking: off | overlap | full
 ```
+
+`paranoia` only affects playback; rips always use full paranoia. With
+`"off"` spndl reads the drive itself, a third of a second at a time, like a
+hardware player, fooyin, mpv or VLC. The other modes go through cdparanoia,
+which verifies what it reads but only writes in ~16 s bursts (it buffers
+~2.7 MB internally), so the drive goes quiet for seconds at a time and
+track starts and seeks take several seconds.
 
 ## User themes
 
@@ -137,7 +147,7 @@ Developed and verified end-to-end in `--demo` mode (playback through
 PipeWire, all keys, visualizers, themes, empty states; audio rips produce
 real tagged FLACs through the actual encoder pipeline, data-disc rips are
 simulated). The hardware paths — real TOC reads and disc-type detection via
-the CDROM ioctls, `cdparanoia` capture, the external ripper tools,
+the CDROM ioctls, raw audio reads, the external ripper tools,
 eject/close — follow the documented kernel/tool interfaces but have **not
 yet been smoke-tested against a physical drive**; if anything misbehaves
 when a drive is attached, that's the first place to look.

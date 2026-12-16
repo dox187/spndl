@@ -1,15 +1,15 @@
 //! Playback engine. A dedicated thread owns the audio source and a cpal output
 //! stream; the UI talks to it over a channel and reads shared atomics.
 //!
-//! Data path: source (cdparanoia or demo synth, 44.1 kHz stereo f32)
+//! Data path: source (direct disc reads, cdparanoia or demo synth; 44.1 kHz stereo f32)
 //!   -> optional linear resampler (if the output device isn't at 44.1 kHz)
 //!   -> ring buffer -> cpal callback (volume, visualizer tap, position count).
 
 pub mod source;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -17,11 +17,20 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-pub use source::PlaySpec;
+pub use source::{Paranoia, PlaySpec};
 
 pub const SRC_RATE: u32 = 44100;
-/// Ring capacity in interleaved samples (~0.5 s of stereo audio).
-const RING_CAP: usize = 44100;
+/// Seconds of audio buffered ahead of the output. Optical drives hiccup now
+/// and then (spin-up, re-seeks, a hard-to-read spot), and cdparanoia only
+/// writes in ~16 s bursts with seconds of silence between them; the buffer has
+/// to ride that out without an audible gap.
+const BUFFER_SECS: usize = 5;
+/// Audio buffered after a start or seek before the output begins consuming,
+/// so the first moments of a track don't stutter while the drive settles.
+const PRIME_SECS: usize = 1;
+/// Source reads per engine pass while the buffer is filling, so commands
+/// (skip, stop, seek) still get handled promptly during the initial fill.
+const FILL_BATCH: usize = 8;
 /// Samples of recent audio kept for the visualizers (~46 ms per 2048 frames).
 const VIZ_CAP: usize = 4096;
 
@@ -58,6 +67,9 @@ pub struct Shared {
     /// Device-domain frames consumed by the output callback since then.
     dev_frames: AtomicU64,
     dev_rate: AtomicU32,
+    /// False after a start/seek until PRIME_SECS are buffered (or the source
+    /// ended); the output plays silence without consuming meanwhile.
+    primed: AtomicBool,
     pub volume: AtomicU8,
     /// Recent output samples for the visualizers.
     pub viz: Mutex<VecDeque<(f32, f32)>>,
@@ -71,6 +83,7 @@ impl Shared {
             base_frames: AtomicU64::new(0),
             dev_frames: AtomicU64::new(0),
             dev_rate: AtomicU32::new(SRC_RATE),
+            primed: AtomicBool::new(false),
             volume: AtomicU8::new(volume),
             viz: Mutex::new(VecDeque::with_capacity(VIZ_CAP)),
         }
@@ -235,16 +248,16 @@ fn build_stream(
         .build_output_stream(
             &config,
             move |out: &mut [f32], _| {
-                if cb_shared.state() != State::Playing {
+                if cb_shared.state() != State::Playing || !cb_shared.primed.load(Relaxed) {
                     out.fill(0.0);
                     return;
                 }
                 let vol = cb_shared.volume.load(Relaxed).min(100) as f32 / 100.0;
                 let gain = vol * vol;
-                let Ok(mut ring) = ring.try_lock() else {
-                    out.fill(0.0);
-                    return;
-                };
+                // Blocking lock: the engine only holds it for a few µs (a len
+                // check or one chunk copy). try_lock() here used to turn every
+                // such collision into a whole period of silence.
+                let mut ring = ring.lock().unwrap_or_else(|p| p.into_inner());
                 let mut viz = cb_shared.viz.try_lock().ok();
                 let mut consumed = 0u64;
                 for frame in out.chunks_mut(channels) {
@@ -286,7 +299,7 @@ fn build_stream(
 }
 
 fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) {
-    let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAP)));
+    let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
 
     // Keep the stream alive for the thread's lifetime. If audio setup fails the
     // UI still runs; the user just sees the error in the status line.
@@ -299,14 +312,31 @@ fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) 
     };
     shared.dev_rate.store(dev_rate, Relaxed);
 
+    // Ring capacity in interleaved device-rate samples.
+    let ring_cap = dev_rate as usize * 2 * BUFFER_SECS;
+    let prime_cap = dev_rate as usize * 2 * PRIME_SECS;
+    ring.lock().unwrap().reserve(ring_cap + 16384);
+
     let mut src: Option<Box<dyn source::AudioSource>> = None;
     let mut eof = false;
     let mut rs = Resampler::new(SRC_RATE, dev_rate);
     let mut src_buf = vec![0f32; 8192];
     let mut out_buf: Vec<f32> = Vec::with_capacity(16384);
+    // True while the source is delivering and the ring isn't full yet: poll
+    // for commands without waiting so the fill continues at drive speed.
+    let mut hungry = false;
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(15)) {
+        let msg = if hungry {
+            rx.try_recv().map_err(|e| match e {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            })
+        } else {
+            rx.recv_timeout(Duration::from_millis(15))
+        };
+        hungry = false;
+        match msg {
             Ok(Cmd::Play {
                 spec,
                 track_index,
@@ -320,6 +350,7 @@ fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) 
                     shared.base_frames.store(start_frame, Relaxed);
                     shared.dev_frames.store(0, Relaxed);
                     shared.track_index.store(track_index, Relaxed);
+                    shared.primed.store(false, Relaxed);
                     shared.set_state(State::Playing);
                 }
                 Err(e) => {
@@ -347,13 +378,17 @@ fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) 
 
         if shared.state() == State::Playing {
             if let Some(s) = src.as_mut() {
-                loop {
-                    if ring.lock().unwrap().len() >= RING_CAP {
+                let mut room = false;
+                let mut got = false;
+                for _ in 0..FILL_BATCH {
+                    room = ring.lock().unwrap().len() < ring_cap;
+                    if !room {
                         break;
                     }
                     match s.read_frames(&mut src_buf) {
                         Ok(source::Read::Data(0)) => break,
                         Ok(source::Read::Data(frames)) => {
+                            got = true;
                             out_buf.clear();
                             rs.process(&src_buf[..frames * 2], &mut out_buf);
                             ring.lock().unwrap().extend(out_buf.iter().copied());
@@ -369,6 +404,12 @@ fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) 
                             break;
                         }
                     }
+                }
+                hungry = got && room && !eof && src.is_some();
+                if !shared.primed.load(Relaxed)
+                    && (eof || ring.lock().unwrap().len() >= prime_cap)
+                {
+                    shared.primed.store(true, Relaxed);
                 }
             }
             if eof && src.is_some() && ring.lock().unwrap().is_empty() {

@@ -1,8 +1,8 @@
 //! Real CD drive backend: Linux cdrom ioctls on /dev/sr* via the nix crate.
 //!
-//! Ioctl numbers and structs are from <linux/cdrom.h>. These are used for the
-//! TOC, drive status and tray control only — audio data itself comes from
-//! cdparanoia (see player::source).
+//! Ioctl numbers and structs are from <linux/cdrom.h>. These cover the TOC,
+//! drive status, tray control and raw audio reads for playback
+//! (`read_audio_sectors`, used by player::source::DirectSource).
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -48,7 +48,22 @@ struct CdromTocEntry {
     datamode: u8,
 }
 
+/// struct cdrom_read_audio with the addr union collapsed to the LBA arm.
+#[repr(C)]
+struct CdromReadAudio {
+    lba: i32,
+    addr_format: u8,
+    nframes: i32,
+    buf: *mut u8,
+}
+
+/// Raw CD-DA bytes per sector (588 stereo frames × 4 bytes).
+pub const RAW_SECTOR_BYTES: usize = 2352;
+/// The kernel rejects CDROMREADAUDIO requests above CD_FRAMES (75) sectors.
+pub const MAX_AUDIO_SECTORS: u32 = 75;
+
 ioctl_readwrite_bad!(cdrom_read_tochdr, 0x5305, CdromTocHdr);
+nix::ioctl_write_ptr_bad!(cdrom_read_audio, 0x530e, CdromReadAudio);
 ioctl_readwrite_bad!(cdrom_read_tocentry, 0x5306, CdromTocEntry);
 ioctl_none_bad!(cdrom_eject, 0x5309);
 ioctl_none_bad!(cdrom_closetray, 0x5319);
@@ -193,6 +208,44 @@ fn read_entry(fd: libc::c_int, track: u8) -> Result<CdromTocEntry> {
     Ok(e)
 }
 
+/// Open a drive for raw audio reads (O_NONBLOCK, like the status polling).
+pub fn open_for_audio(device: &str) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(device)
+}
+
+/// Read whole audio sectors starting at `lba` into `buf`, whose length must be
+/// a multiple of RAW_SECTOR_BYTES and at most MAX_AUDIO_SECTORS sectors.
+/// Output is 16-bit little-endian interleaved stereo, exactly as on the disc.
+pub fn read_audio_sectors(file: &File, lba: u32, buf: &mut [u8]) -> nix::Result<()> {
+    let nframes = buf.len() / RAW_SECTOR_BYTES;
+    assert!(
+        buf.len().is_multiple_of(RAW_SECTOR_BYTES)
+            && (1..=MAX_AUDIO_SECTORS as usize).contains(&nframes),
+        "bad CDROMREADAUDIO buffer length {}",
+        buf.len()
+    );
+    let req = CdromReadAudio {
+        lba: lba as i32,
+        addr_format: CDROM_LBA,
+        nframes: nframes as i32,
+        buf: buf.as_mut_ptr(),
+    };
+    // SAFETY: req.buf points at nframes * 2352 writable bytes that outlive the
+    // call; the kernel copies at most that much into it.
+    unsafe { cdrom_read_audio(file.as_raw_fd(), &req) }.map(|_| ())
+}
+
+/// Sectors between the last audio track and the data session on a CD-Extra.
+const SESSION_GAP_SECTORS: u32 = 11400;
+
+/// ctrl is the high nibble of adr_ctrl; bit 0x04 marks a data track.
+fn is_data_entry(e: &CdromTocEntry) -> bool {
+    (e.adr_ctrl >> 4) & 0x04 != 0
+}
+
 fn read_toc(fd: libc::c_int) -> Result<DiscInfo> {
     let mut hdr = CdromTocHdr::default();
     unsafe { cdrom_read_tochdr(fd, &mut hdr) }.context("CDROMREADTOCHDR")?;
@@ -211,12 +264,19 @@ fn read_toc(fd: libc::c_int) -> Result<DiscInfo> {
             .get(i + 1)
             .map(|n| n.lba.max(0) as u32)
             .unwrap_or(lead_out_lba);
-        // ctrl is the high nibble; bit 0x04 marks a data track.
-        let is_data = (e.adr_ctrl >> 4) & 0x04 != 0;
+        let is_data = is_data_entry(e);
+        let mut sectors = end.saturating_sub(start);
+        // Enhanced CD (CD-Extra): the data track sits in a second session, and
+        // the TOC gap before it (lead-out 6750 + lead-in 4500 + pregap 150) is
+        // unreadable, not audio. cdparanoia applies the same correction.
+        let next_is_data = entries.get(i + 1).is_some_and(is_data_entry);
+        if !is_data && next_is_data && sectors > SESSION_GAP_SECTORS {
+            sectors -= SESSION_GAP_SECTORS;
+        }
         tracks.push(TrackInfo {
             number: e.track,
             start_lba: start,
-            sectors: end.saturating_sub(start),
+            sectors,
             is_data,
         });
     }
