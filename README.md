@@ -165,6 +165,36 @@ gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900"]  # optional
 `bg`/`fg`/`accent` are required; the rest are derived if omitted. The gradient
 colors the visualizers low→high. Invalid files are skipped silently.
 
+## Gapless playback
+
+When tracks play in order (shuffle off, repeat not set to one track), spndl
+reads the disc as one continuous stream from the selected track to the last
+audio track that follows it without a break (a data track or the CD-Extra
+session gap ends the stream), so live albums and mixes play without a pause
+between tracks. The track number and time switch exactly when the next
+track's first sample reaches the audio device. Turning shuffle or repeat-one
+on drops the already-buffered next track; the current track plays to its end.
+
+### Debug switch: PCM dump
+
+Set `SPNDL_PCM_DUMP=<path>` to write every sample the audio callback takes
+from the buffer to `<path>`, as raw signed 16-bit little-endian interleaved
+stereo. Samples are written before the volume is applied, and silence the
+player inserts is left out. The total underrun count (frames of silence
+emitted while playing because the buffer ran dry) goes to `<path>.underrun`.
+The file is written by a background thread, not by the audio callback.
+
+To check gapless playback on a real disc: set the volume to 100 %, make sure
+the output runs at 44.1 kHz (otherwise the dump holds resampled audio), play
+the disc in order from track 1 to the end, then compare the dump with one
+continuous read of the same sectors, e.g.
+
+```sh
+SPNDL_PCM_DUMP=/tmp/play.raw spndl
+cdparanoia -Z -r 1- /tmp/disc.raw      # or any raw CD-DA read of the range
+cmp /tmp/play.raw /tmp/disc.raw && cat /tmp/play.raw.underrun   # expect 0
+```
+
 ## Status / testing notes
 
 Developed and verified end-to-end in `--demo` mode (playback through

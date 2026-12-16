@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -294,9 +294,28 @@ impl PlayerIface {
     }
 }
 
+/// How often the MPRIS thread re-checks state when nobody pokes it.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Sleep until poked or `timeout` passes. Pokes that piled up while the
+/// thread was busy collapse into one wake-up.
+fn wait_wake(rx: &Receiver<()>, timeout: Duration) {
+    match rx.recv_timeout(timeout) {
+        Ok(()) => while rx.try_recv().is_ok() {},
+        Err(RecvTimeoutError::Timeout) => {}
+        // The app side is gone (shutting down): fall back to plain polling.
+        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(timeout),
+    }
+}
+
 /// Serve MPRIS until the process exits. Also emits PropertiesChanged when the
 /// visible state moves, so `playerctl --follow` and shell widgets update.
-pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisCmd>) {
+///
+/// Returns a wake handle: send `()` after changing `now` and the thread
+/// publishes the change at once instead of at its next 500 ms poll, so the
+/// metadata switches together with the sound at a gapless track change.
+pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisCmd>) -> Sender<()> {
+    let (wake_tx, wake_rx) = channel::<()>();
     std::thread::Builder::new()
         .name("mpris".into())
         .spawn(move || {
@@ -326,7 +345,7 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
             let mut last_now = NowPlaying::default();
             let mut last_vol = u8::MAX;
             loop {
-                std::thread::sleep(Duration::from_millis(500));
+                wait_wake(&wake_rx, POLL);
                 let status = playback_status(&shared);
                 let snap = now.lock().map(|n| n.clone()).unwrap_or_default();
                 let vol = shared.volume.load(Relaxed);
@@ -361,4 +380,62 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
             }
         })
         .ok();
+    wake_tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn poke_wakes_the_thread_early() {
+        let (tx, rx) = channel();
+        tx.send(()).unwrap();
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn poke_from_another_thread_interrupts_the_wait() {
+        let (tx, rx) = channel();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            tx.send(()).unwrap();
+            tx
+        });
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let _tx = h.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_poke_the_wait_times_out() {
+        let (tx, rx) = channel::<()>();
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50));
+        drop(tx);
+    }
+
+    #[test]
+    fn many_pokes_collapse_into_one_wake() {
+        let (tx, rx) = channel();
+        for _ in 0..5 {
+            tx.send(()).unwrap();
+        }
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(rx.try_recv().is_err(), "queued pokes were not drained");
+    }
+
+    #[test]
+    fn dropped_sender_falls_back_to_polling() {
+        let (tx, rx) = channel::<()>();
+        drop(tx);
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50));
+    }
 }

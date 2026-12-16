@@ -18,7 +18,9 @@ use crate::config::{Config, Settings};
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, LookupError, MetaEvent, MetaState};
 use crate::mpris::{self, MprisCmd, NowPlaying};
-use crate::player::{Cmd, Paranoia, PlaySpec, Player, State, SRC_RATE};
+use crate::player::{
+    Cmd, Paranoia, PlaySpec, Player, Segment, Snapshot, SourceKind, State, SRC_RATE,
+};
 use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
@@ -76,6 +78,11 @@ pub struct App {
     pending_resume: Option<(usize, u64)>,
     mpris_rx: Option<Receiver<MprisCmd>>,
     mpris_now: std::sync::Arc<std::sync::Mutex<NowPlaying>>,
+    /// Pokes the MPRIS thread after `mpris_now` changed (see `mpris::spawn`).
+    mpris_wake: Option<Sender<()>>,
+    /// A `Play` was just sent for this track; until the player's snapshot
+    /// shows it (or the timeout passes) the snapshot is stale and ignored.
+    awaiting_play: Option<(usize, Instant)>,
     pub rip: Option<RipPanel>,
     rip_dir: std::path::PathBuf,
     paranoia: Paranoia,
@@ -99,12 +106,12 @@ impl App {
         let (meta_tx, meta_rx) = channel();
 
         let mpris_now = std::sync::Arc::new(std::sync::Mutex::new(NowPlaying::default()));
-        let mpris_rx = if cfg.mpris {
+        let (mpris_rx, mpris_wake) = if cfg.mpris {
             let (tx, rx) = channel();
-            mpris::spawn(player.shared.clone(), mpris_now.clone(), tx);
-            Some(rx)
+            let wake = mpris::spawn(player.shared.clone(), mpris_now.clone(), tx);
+            (Some(rx), Some(wake))
         } else {
-            None
+            (None, None)
         };
 
         let mut app = Self {
@@ -136,6 +143,8 @@ impl App {
             pending_resume: None,
             mpris_rx,
             mpris_now,
+            mpris_wake,
+            awaiting_play: None,
             rip: None,
             rip_dir: cfg.rip_dir_path(),
             paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
@@ -144,6 +153,9 @@ impl App {
             frames: 0,
             should_quit: false,
         };
+        // The engine defaults to "stop at the next boundary"; tell it the
+        // actual sequencing mode (shuffle off, repeat off: play on).
+        app.sync_continue();
         // Plain playback reads the drive directly; only verified playback
         // (paranoia = overlap/full) needs the external binary.
         if !demo && app.paranoia.uses_cdparanoia() && !cdparanoia_available() {
@@ -178,6 +190,7 @@ impl App {
                 last_poll = Instant::now();
             }
             self.tick_meta();
+            self.follow_player(false);
             self.drain_events();
             self.update_mpris_now();
             self.viz.update(&self.player.shared);
@@ -194,6 +207,7 @@ impl App {
                 }
             }
         }
+        self.follow_player(false);
         self.save_resume(true);
         self.save_settings();
         if let Some(job) = self.rip.as_ref().and_then(|r| r.job.as_ref()) {
@@ -240,6 +254,8 @@ impl App {
     }
 
     fn save_resume(&mut self, force: bool) {
+        // Make sure `current` and the position belong to the same track.
+        self.follow_player(false);
         if let (Some(d), Some(cur)) = (self.disc.as_ref(), self.current) {
             if self.player.shared.state() != State::Stopped {
                 let frames = self.player.shared.pos_frames();
@@ -503,7 +519,12 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(ev) = self.player.events.try_recv() {
             match ev {
-                crate::player::PlayerEvent::TrackEnded => self.on_track_ended(),
+                crate::player::PlayerEvent::TrackEnded => {
+                    // The run is over: `current` must be its last track
+                    // before the sequencing decision below.
+                    self.follow_player(true);
+                    self.on_track_ended();
+                }
                 crate::player::PlayerEvent::Error(e) => self.set_status(format!("⚠ {e}")),
             }
         }
@@ -519,6 +540,7 @@ impl App {
     }
 
     fn on_mpris(&mut self, cmd: MprisCmd) {
+        self.follow_player(false);
         match cmd {
             MprisCmd::PlayPause => self.toggle_play(),
             MprisCmd::Play => match self.player.shared.state() {
@@ -562,6 +584,7 @@ impl App {
                 if self.shuffle != on {
                     self.shuffle = on;
                     self.rebuild_order();
+                    self.sync_continue();
                 }
             }
             MprisCmd::SetLoop(s) => {
@@ -570,6 +593,7 @@ impl App {
                     "Playlist" => Repeat::Disc,
                     _ => Repeat::Off,
                 };
+                self.sync_continue();
             }
             MprisCmd::Quit => self.should_quit = true,
             MprisCmd::Unavailable(e) => self.set_status(format!("mpris off: {e}")),
@@ -605,11 +629,55 @@ impl App {
                 ..Default::default()
             },
         };
-        if let Ok(mut now) = self.mpris_now.lock() {
-            if *now != snap {
+        let changed = match self.mpris_now.lock() {
+            Ok(mut now) if *now != snap => {
                 *now = snap;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            // Publish now instead of at the MPRIS thread's next poll.
+            if let Some(wake) = &self.mpris_wake {
+                let _ = wake.send(());
             }
         }
+    }
+
+    /// Follow the track the sound is on. A gapless run moves from track to
+    /// track inside the player, so before each draw the app reads the
+    /// player's snapshot and, if the track changed, moves `current`, the
+    /// selection (only if it was on the old track), `last_seek` and the
+    /// resume position along. `ended`: a `TrackEnded` just arrived, so the
+    /// snapshot is read whatever the state.
+    fn follow_player(&mut self, ended: bool) {
+        let snap = self.player.shared.snapshot();
+        let Some(new) = followed_track(
+            self.current,
+            snap,
+            ended,
+            &mut self.awaiting_play,
+            Instant::now(),
+        ) else {
+            return;
+        };
+        let Some(d) = self.disc.as_ref().filter(|d| new < d.tracks.len()) else {
+            return;
+        };
+        let old = self.current;
+        self.current = Some(new);
+        if old == Some(self.selected) {
+            self.selected = new;
+        }
+        self.last_seek = None;
+        let disc_id = d.disc_id.clone();
+        self.resume.set(&disc_id, new, snap.pos_frames, false);
+    }
+
+    /// Tell the player whether to play through track boundaries.
+    fn sync_continue(&self) {
+        self.player
+            .send(Cmd::Continue(continue_run(self.shuffle, self.repeat)));
     }
 
     // -- sequencing --------------------------------------------------------
@@ -665,26 +733,23 @@ impl App {
 
     // -- transport ---------------------------------------------------------
 
+    /// The run starting at track `i`: it extends over the following audio
+    /// tracks that are contiguous on the disc (see `run_segments`).
     fn play_spec(&self, i: usize) -> Option<PlaySpec> {
         let d = self.disc.as_ref()?;
-        let t = d.tracks.get(i)?;
-        if t.is_data {
-            return None;
-        }
-        Some(if self.demo {
-            PlaySpec::Demo {
-                seed: i as u64,
-                total_frames: t.total_frames(),
-            }
+        let segments = run_segments(d, i)?;
+        let kind = if self.demo {
+            SourceKind::Demo
         } else {
-            PlaySpec::Cd {
+            let t = &d.tracks[i];
+            SourceKind::Cd {
                 device: self.device.clone(),
-                track: t.number,
                 start_lba: t.start_lba,
-                sectors: t.sectors,
+                first_track: t.number,
                 paranoia: self.paranoia,
             }
-        })
+        };
+        Some(PlaySpec { kind, segments })
     }
 
     fn play_index(&mut self, i: usize) {
@@ -698,11 +763,8 @@ impl App {
             return;
         };
         self.pending_resume = None;
-        self.player.send(Cmd::Play {
-            spec,
-            track_index: i,
-            start_frame,
-        });
+        self.player.send(Cmd::Play { spec, start_frame });
+        self.awaiting_play = Some((i, Instant::now()));
         self.current = Some(i);
         self.selected = i;
     }
@@ -834,6 +896,7 @@ impl App {
     // -- input -------------------------------------------------------------
 
     fn on_key(&mut self, key: KeyEvent) {
+        self.follow_player(false);
         if self.show_help
             && !(key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -899,6 +962,7 @@ impl App {
             KeyCode::Char('s') => {
                 self.shuffle = !self.shuffle;
                 self.rebuild_order();
+                self.sync_continue();
                 self.set_status(if self.shuffle {
                     "shuffle on"
                 } else {
@@ -907,6 +971,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.repeat = self.repeat.next();
+                self.sync_continue();
                 self.set_status(format!("repeat: {}", self.repeat.label()));
             }
             KeyCode::Char('t') => {
@@ -1180,12 +1245,79 @@ fn sync_settings(path: &Path, saved: &mut Settings, now: Settings) -> Option<Str
     res.err().map(|e| format!("⚠ config not saved: {e:#}"))
 }
 
+/// How long a stale player snapshot is ignored after a `Play`.
+const PLAY_SETTLE: Duration = Duration::from_secs(1);
+
+/// Whether the player should play through track boundaries: only when the
+/// next track is simply the following one (no shuffle, no repeat-one).
+/// `Repeat::Off` and `Repeat::Disc` both continue; the wrap from the last
+/// track to the first is never inside a run (the run ends there).
+fn continue_run(shuffle: bool, repeat: Repeat) -> bool {
+    !shuffle && repeat != Repeat::Track
+}
+
+/// The segments of the gapless run that starts at track `i`: that track and
+/// every following one while it is audio, numbered consecutively and starting
+/// exactly where the previous one ends on the disc (a data track or the
+/// CD-Extra session gap ends the run). `None` for a data or missing track.
+pub(crate) fn run_segments(d: &DiscInfo, i: usize) -> Option<Vec<Segment>> {
+    let first = d.tracks.get(i)?;
+    if first.is_data {
+        return None;
+    }
+    let mut segments = vec![Segment {
+        track_index: i,
+        frames: first.total_frames(),
+    }];
+    let mut prev = first;
+    for (k, t) in d.tracks.iter().enumerate().skip(i + 1) {
+        let contiguous = !t.is_data
+            && t.number == prev.number.wrapping_add(1)
+            && t.start_lba == prev.start_lba + prev.sectors;
+        if !contiguous {
+            break;
+        }
+        segments.push(Segment {
+            track_index: k,
+            frames: t.total_frames(),
+        });
+        prev = t;
+    }
+    Some(segments)
+}
+
+/// Decide whether `current` has to move to follow the player's snapshot.
+/// Returns the new track, if any. While a `Play` is awaited the snapshot may
+/// still show the old track, so it is ignored until it shows the awaited
+/// one (or `PLAY_SETTLE` has passed). `ended` reads the snapshot whatever
+/// the state (a finished run is not "playing" any more).
+fn followed_track(
+    current: Option<usize>,
+    snap: Snapshot,
+    ended: bool,
+    awaiting: &mut Option<(usize, Instant)>,
+    now: Instant,
+) -> Option<usize> {
+    let cur = current?;
+    if !ended && snap.state == State::Stopped {
+        return None;
+    }
+    if let Some((track, since)) = *awaiting {
+        if snap.track_index == track || now.duration_since(since) >= PLAY_SETTLE {
+            *awaiting = None;
+        } else {
+            return None;
+        }
+    }
+    (snap.track_index != cur).then_some(snap.track_index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cd::TrackInfo;
 
-    fn disc(id: &str) -> DiscInfo {
+    fn single_track_disc(id: &str) -> DiscInfo {
         DiscInfo {
             tracks: vec![TrackInfo {
                 number: 1,
@@ -1218,7 +1350,7 @@ mod tests {
         RipPanel {
             target: rip::RipTarget::AudioCd {
                 device: "/dev/null".into(),
-                disc: disc("a"),
+                disc: single_track_disc("a"),
                 meta: m,
                 demo: true,
             },
@@ -1505,5 +1637,190 @@ mod tests {
             meta_state_text(retry(0), now).as_deref(),
             Some("retrying in 1 s…")
         );
+    }
+
+    fn track(number: u8, start_lba: u32, sectors: u32, is_data: bool) -> TrackInfo {
+        TrackInfo {
+            number,
+            start_lba,
+            sectors,
+            is_data,
+        }
+    }
+
+    fn disc(tracks: Vec<TrackInfo>) -> DiscInfo {
+        let lead_out_lba = tracks.last().map(|t| t.start_lba + t.sectors).unwrap_or(0);
+        DiscInfo {
+            tracks,
+            lead_out_lba,
+            disc_id: "test".into(),
+            cddb_id: 0,
+        }
+    }
+
+    fn indices(segs: &[Segment]) -> Vec<usize> {
+        segs.iter().map(|s| s.track_index).collect()
+    }
+
+    #[test]
+    fn run_covers_the_rest_of_an_audio_disc() {
+        let d = disc(vec![
+            track(1, 0, 1000, false),
+            track(2, 1000, 2000, false),
+            track(3, 3000, 500, false),
+        ]);
+        let run = run_segments(&d, 0).unwrap();
+        assert_eq!(indices(&run), vec![0, 1, 2]);
+        assert_eq!(run[1].frames, 2000 * FRAMES_PER_SECTOR);
+        assert_eq!(run[1].frames, d.tracks[1].total_frames());
+        assert_eq!(indices(&run_segments(&d, 1).unwrap()), vec![1, 2]);
+    }
+
+    #[test]
+    fn run_from_the_last_track_is_one_segment() {
+        let d = disc(vec![track(1, 0, 1000, false), track(2, 1000, 700, false)]);
+        let run = run_segments(&d, 1).unwrap();
+        assert_eq!(indices(&run), vec![1]);
+        assert_eq!(run[0].frames, 700 * FRAMES_PER_SECTOR);
+    }
+
+    #[test]
+    fn run_stops_before_a_data_track() {
+        // Mixed-mode disc: data track in the middle (still contiguous LBAs).
+        let d = disc(vec![
+            track(1, 0, 1000, false),
+            track(2, 1000, 1000, false),
+            track(3, 2000, 4000, true),
+            track(4, 6000, 800, false),
+        ]);
+        assert_eq!(indices(&run_segments(&d, 0).unwrap()), vec![0, 1]);
+        assert!(
+            run_segments(&d, 2).is_none(),
+            "a data track is not playable"
+        );
+        assert_eq!(indices(&run_segments(&d, 3).unwrap()), vec![3]);
+    }
+
+    #[test]
+    fn run_stops_at_a_cd_extra_session_gap() {
+        // CD-Extra: the data session starts after a gap, so the audio
+        // session's last track ends where the gap begins; a stray audio-looking
+        // entry past the gap must not join the run.
+        let d = disc(vec![
+            track(1, 0, 1000, false),
+            track(2, 1000, 1000, false),
+            track(3, 2000 + 11400, 500, false),
+        ]);
+        assert_eq!(indices(&run_segments(&d, 0).unwrap()), vec![0, 1]);
+        assert_eq!(indices(&run_segments(&d, 2).unwrap()), vec![2]);
+    }
+
+    #[test]
+    fn run_stops_when_track_numbers_skip() {
+        let d = disc(vec![track(1, 0, 1000, false), track(3, 1000, 1000, false)]);
+        assert_eq!(indices(&run_segments(&d, 0).unwrap()), vec![0]);
+    }
+
+    #[test]
+    fn run_for_a_missing_track_is_none() {
+        let d = disc(vec![track(1, 0, 1000, false)]);
+        assert!(run_segments(&d, 5).is_none());
+    }
+
+    #[test]
+    fn demo_disc_is_one_run() {
+        let d = demo::disc_info();
+        let run = run_segments(&d, 0).unwrap();
+        assert_eq!(run.len(), d.tracks.len());
+    }
+
+    #[test]
+    fn continue_follows_shuffle_and_repeat() {
+        assert!(continue_run(false, Repeat::Off));
+        assert!(continue_run(false, Repeat::Disc));
+        assert!(!continue_run(false, Repeat::Track));
+        assert!(!continue_run(true, Repeat::Off));
+        assert!(!continue_run(true, Repeat::Disc));
+        assert!(!continue_run(true, Repeat::Track));
+    }
+
+    fn snap(state: State, track_index: usize) -> Snapshot {
+        Snapshot {
+            state,
+            track_index,
+            pos_frames: 0,
+        }
+    }
+
+    #[test]
+    fn follow_moves_to_the_players_track() {
+        let mut aw = None;
+        let now = Instant::now();
+        assert_eq!(
+            followed_track(Some(1), snap(State::Playing, 2), false, &mut aw, now),
+            Some(2)
+        );
+        assert_eq!(
+            followed_track(Some(2), snap(State::Paused, 3), false, &mut aw, now),
+            Some(3)
+        );
+        assert_eq!(
+            followed_track(Some(2), snap(State::Playing, 2), false, &mut aw, now),
+            None
+        );
+    }
+
+    #[test]
+    fn follow_ignores_stopped_and_idle() {
+        let mut aw = None;
+        let now = Instant::now();
+        assert_eq!(
+            followed_track(Some(1), snap(State::Stopped, 0), false, &mut aw, now),
+            None
+        );
+        assert_eq!(
+            followed_track(None, snap(State::Playing, 4), false, &mut aw, now),
+            None
+        );
+        // After a finished run the state does not matter.
+        assert_eq!(
+            followed_track(Some(1), snap(State::Stopped, 5), true, &mut aw, now),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn follow_waits_for_an_awaited_play() {
+        let t0 = Instant::now();
+        let mut aw = Some((4, t0));
+        // The engine still reports the old track: not a track change.
+        assert_eq!(
+            followed_track(Some(4), snap(State::Playing, 1), false, &mut aw, t0),
+            None
+        );
+        assert!(aw.is_some());
+        // It caught up: the wait is over, nothing to move.
+        assert_eq!(
+            followed_track(Some(4), snap(State::Playing, 4), false, &mut aw, t0),
+            None
+        );
+        assert!(aw.is_none());
+        // A later boundary is followed again.
+        assert_eq!(
+            followed_track(Some(4), snap(State::Playing, 5), false, &mut aw, t0),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn follow_gives_up_waiting_after_the_timeout() {
+        let t0 = Instant::now();
+        let mut aw = Some((4, t0));
+        let later = t0 + PLAY_SETTLE + Duration::from_millis(1);
+        assert_eq!(
+            followed_track(Some(4), snap(State::Playing, 1), false, &mut aw, later),
+            Some(1)
+        );
+        assert!(aw.is_none());
     }
 }
