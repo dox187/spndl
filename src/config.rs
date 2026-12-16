@@ -1,6 +1,71 @@
 //! ~/.config/spndl/config.toml — all fields optional; missing file means defaults.
+//!
+//! The app creates the file at first start ([`Config::ensure_file`]) and writes
+//! the settings changed in the interface back into it ([`Config::save_changes`]).
+//! Only the keys in [`Settings`] are ever written; everything else in the file
+//! (comments, key order, unknown keys, `device`, ...) is left as the user wrote it.
 
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 use serde::Deserialize;
+use toml_edit::{DocumentMut, Item, Value};
+
+/// Repeat mode. Stored in the config as `repeat = "off" | "track" | "disc"`;
+/// an unknown value reads as `Off` instead of failing the whole file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(from = "String")]
+pub enum Repeat {
+    #[default]
+    Off,
+    Track,
+    Disc,
+}
+
+impl From<String> for Repeat {
+    fn from(s: String) -> Self {
+        Repeat::from_name(&s).unwrap_or_default()
+    }
+}
+
+impl Repeat {
+    pub fn next(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::Track,
+            Repeat::Track => Repeat::Disc,
+            Repeat::Disc => Repeat::Off,
+        }
+    }
+
+    /// Name shown in the status line; also the value written to the config.
+    pub fn label(self) -> &'static str {
+        match self {
+            Repeat::Off => "off",
+            Repeat::Track => "track",
+            Repeat::Disc => "disc",
+        }
+    }
+
+    pub fn mpris_label(self) -> &'static str {
+        match self {
+            Repeat::Off => "None",
+            Repeat::Track => "Track",
+            Repeat::Disc => "Playlist",
+        }
+    }
+
+    /// Case-insensitive inverse of [`Repeat::label`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Repeat::Off),
+            "track" => Some(Repeat::Track),
+            "disc" => Some(Repeat::Disc),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -20,6 +85,10 @@ pub struct Config {
     /// Read verification while playing: "off" (direct drive reads) |
     /// "overlap" (cdparanoia -Y) | "full" (cdparanoia). Rips always use full.
     pub paranoia: String,
+    /// Shuffle play order.
+    pub shuffle: bool,
+    /// Repeat mode: "off" | "track" | "disc".
+    pub repeat: Repeat,
 }
 
 impl Default for Config {
@@ -32,26 +101,62 @@ impl Default for Config {
             mpris: true,
             rip_dir: "~/Discs".into(),
             paranoia: "off".into(),
+            shuffle: false,
+            repeat: Repeat::Off,
         }
     }
 }
 
+/// The settings the interface changes and the app writes back to the config.
+/// Values are in the exact form written to the file:
+/// - `theme`: the resolved theme's display name (`Theme::name`), which
+///   `theme::find_theme` matches exactly on the next start;
+/// - `visualizer`: `VizKind::name()`;
+/// - `volume`: 0-100.
+///
+/// `device` is deliberately absent: it can come from `-d` on the command line
+/// and is never written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub theme: String,
+    pub volume: u8,
+    pub visualizer: String,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Config::default().settings()
+    }
+}
+
 impl Config {
-    pub fn rip_dir_path(&self) -> std::path::PathBuf {
+    pub fn rip_dir_path(&self) -> PathBuf {
         if let Some(rest) = self.rip_dir.strip_prefix("~/") {
             if let Some(home) = dirs::home_dir() {
                 return home.join(rest);
             }
         }
-        std::path::PathBuf::from(&self.rip_dir)
+        PathBuf::from(&self.rip_dir)
+    }
+
+    /// `$XDG_CONFIG_HOME/spndl/config.toml` (usually `~/.config/...`).
+    pub fn path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("spndl").join("config.toml"))
     }
 
     pub fn load() -> Self {
-        let Some(dir) = dirs::config_dir() else {
-            return Self::default();
-        };
-        let path = dir.join("spndl").join("config.toml");
-        match std::fs::read_to_string(&path) {
+        match Self::path() {
+            Some(path) => Self::load_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    /// Reads `path`; a missing file means defaults, a bad one prints a warning
+    /// and means defaults.
+    pub fn load_from(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(src) => toml::from_str(&src).unwrap_or_else(|e| {
                 eprintln!("spndl: bad config {}: {e}", path.display());
                 Self::default()
@@ -59,6 +164,168 @@ impl Config {
             Err(_) => Self::default(),
         }
     }
+
+    /// The saved-settings view of this config, as read from the file
+    /// (theme and visualizer unresolved, volume clamped to 100).
+    pub fn settings(&self) -> Settings {
+        Settings {
+            theme: self.theme.clone(),
+            volume: self.volume.min(100),
+            visualizer: self.visualizer.clone(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        }
+    }
+
+    /// F1: if `path` does not exist, create it (and its parent directory)
+    /// with every key at its default and a one-line comment per key.
+    /// An existing file is never touched. Returns `Ok(true)` if it was created.
+    pub fn ensure_file(path: &Path) -> Result<bool> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("cannot create {}", path.display())),
+        };
+        file.write_all(default_file_contents().as_bytes())
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(true)
+    }
+
+    /// F2: write the keys whose value differs between `prev` (last saved)
+    /// and `now` into the file at `path`. Re-reads the file from disk,
+    /// edits it with `toml_edit` (comments, order and unknown keys kept),
+    /// writes a temp file and renames it over the config. A file that does
+    /// not parse is left untouched and an error is returned. A missing file
+    /// is created holding just the changed keys. Returns `Ok(true)` if the
+    /// file was written, `Ok(false)` if `prev == now` (nothing written).
+    pub fn save_changes(path: &Path, prev: &Settings, now: &Settings) -> Result<bool> {
+        if prev == now {
+            return Ok(false);
+        }
+        // Write through a symlinked config instead of replacing the link.
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = path.as_path();
+        let src = match fs::read_to_string(path) {
+            Ok(src) => src,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        let mut doc: DocumentMut = src
+            .parse()
+            .with_context(|| format!("does not parse: {}", path.display()))?;
+        toml::from_str::<Config>(&src)
+            .with_context(|| format!("not a valid config: {}", path.display()))?;
+
+        if prev.theme != now.theme {
+            set_key(&mut doc, "theme", now.theme.as_str());
+        }
+        if prev.volume != now.volume {
+            set_key(&mut doc, "volume", i64::from(now.volume.min(100)));
+        }
+        if prev.visualizer != now.visualizer {
+            set_key(&mut doc, "visualizer", now.visualizer.as_str());
+        }
+        if prev.shuffle != now.shuffle {
+            set_key(&mut doc, "shuffle", now.shuffle);
+        }
+        if prev.repeat != now.repeat {
+            set_key(&mut doc, "repeat", now.repeat.label());
+        }
+
+        write_atomic(path, doc.to_string().as_bytes())?;
+        Ok(true)
+    }
+}
+
+/// Column the per-key comments of a freshly created config start at.
+const COMMENT_COLUMN: usize = 26;
+
+/// The config written by [`Config::ensure_file`]: every key at its default,
+/// each with a comment naming the key that changes it (or what it is for).
+fn default_file_contents() -> String {
+    let d = Config::default();
+    let entries: [(&str, Value, &str); 9] = [
+        (
+            "device",
+            d.device.as_str().into(),
+            "CD device; -d overrides it for one run",
+        ),
+        ("theme", d.theme.as_str().into(), "t"),
+        ("volume", i64::from(d.volume).into(), "+ / -"),
+        (
+            "visualizer",
+            d.visualizer.as_str().into(),
+            "v: spectrum | vu | scope | discman",
+        ),
+        ("mpris", d.mpris.into(), "media keys / playerctl over D-Bus"),
+        ("rip_dir", d.rip_dir.as_str().into(), "where rips are saved"),
+        (
+            "paranoia",
+            d.paranoia.as_str().into(),
+            "read check while playing: off | overlap | full",
+        ),
+        ("shuffle", d.shuffle.into(), "s"),
+        ("repeat", d.repeat.label().into(), "r: off | track | disc"),
+    ];
+    let mut out = String::from(
+        "# spndl settings. Created at first start; the app writes the settings\n\
+         # changed in the interface back here. Comments and unknown keys are kept.\n\n",
+    );
+    for (key, value, comment) in entries {
+        let line = format!("{key} = {}", value.decorated("", ""));
+        out.push_str(&format!("{line:<COMMENT_COLUMN$}# {comment}\n"));
+    }
+    out
+}
+
+/// Sets top-level `key` to `value`, keeping the existing entry's position
+/// and its decor (leading comments, trailing `# ...`). A missing key is appended.
+fn set_key(doc: &mut DocumentMut, key: &str, value: impl Into<Value>) {
+    let mut value = value.into();
+    match doc.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => {
+            doc[key] = Item::Value(value);
+        }
+    }
+}
+
+/// Writes `bytes` to a temp file beside `path` and renames it over `path`.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> Result<()> {
+        let mut file =
+            fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        if let Ok(meta) = fs::metadata(path) {
+            // Keep the user's permissions on the config.
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -72,5 +339,247 @@ mod tests {
         assert_eq!(c.device, "/dev/sr0");
         assert_eq!(c.theme, "hifi");
         assert_eq!(c.paranoia, "off");
+        assert!(!c.shuffle);
+        assert_eq!(c.repeat, Repeat::Off);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_parse() {
+        let c: Config = toml::from_str("shuffle = true\nrepeat = \"Disc\"").unwrap();
+        assert!(c.shuffle);
+        assert_eq!(c.repeat, Repeat::Disc);
+        let c: Config = toml::from_str("repeat = \"track\"").unwrap();
+        assert_eq!(c.repeat, Repeat::Track);
+        // An unknown value falls back to off instead of rejecting the file.
+        let c: Config = toml::from_str("repeat = \"sometimes\"\nvolume = 7").unwrap();
+        assert_eq!(c.repeat, Repeat::Off);
+        assert_eq!(c.volume, 7);
+    }
+
+    #[test]
+    fn repeat_label_round_trips() {
+        for r in [Repeat::Off, Repeat::Track, Repeat::Disc] {
+            assert_eq!(Repeat::from_name(r.label()), Some(r));
+        }
+    }
+
+    /// A unique temp directory, removed on drop. Never the real config.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "spndl-config-test-{tag}-{}-{}-{nanos}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("spndl").join("config.toml")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_is_default(c: &Config) {
+        let d = Config::default();
+        assert_eq!(c.device, d.device);
+        assert_eq!(c.theme, d.theme);
+        assert_eq!(c.volume, d.volume);
+        assert_eq!(c.visualizer, d.visualizer);
+        assert_eq!(c.mpris, d.mpris);
+        assert_eq!(c.rip_dir, d.rip_dir);
+        assert_eq!(c.paranoia, d.paranoia);
+        assert_eq!(c.shuffle, d.shuffle);
+        assert_eq!(c.repeat, d.repeat);
+    }
+
+    #[test]
+    fn ensure_file_creates_defaults_that_round_trip() {
+        let tmp = TempDir::new("create");
+        let path = tmp.config();
+        assert!(Config::ensure_file(&path).unwrap());
+        let src = fs::read_to_string(&path).unwrap();
+        // Strict parse: the created file must be valid as written.
+        let parsed: Config = toml::from_str(&src).unwrap();
+        assert_is_default(&parsed);
+        assert_is_default(&Config::load_from(&path));
+        // Every key, in order, each with a one-line comment.
+        let keys: Vec<&str> = src
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                assert!(l.contains(" # "), "no comment on {l:?}");
+                l.split('=').next().unwrap().trim()
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "device",
+                "theme",
+                "volume",
+                "visualizer",
+                "mpris",
+                "rip_dir",
+                "paranoia",
+                "shuffle",
+                "repeat"
+            ]
+        );
+        assert!(src.contains("# t\n"));
+        assert!(src.contains("# s\n"));
+        assert!(src.contains("# r: off | track | disc\n"));
+    }
+
+    #[test]
+    fn ensure_file_keeps_existing_file() {
+        let tmp = TempDir::new("keep");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "volume = 3 # mine\n").unwrap();
+        assert!(!Config::ensure_file(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "volume = 3 # mine\n");
+    }
+
+    #[test]
+    fn save_changes_updates_only_changed_keys() {
+        let tmp = TempDir::new("save");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+# my settings
+theme = \"amber\"   # t, my favourite
+future_key = [1, 2]  # unknown to this version
+
+# loud
+volume = 80 # + / -
+visualizer = \"vu\"
+";
+        fs::write(&path, original).unwrap();
+        let prev = Settings {
+            theme: "amber".into(),
+            ..Settings::default()
+        };
+        let now = Settings {
+            volume: 35,
+            shuffle: true,
+            repeat: Repeat::Disc,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written,
+            "\
+# my settings
+theme = \"amber\"   # t, my favourite
+future_key = [1, 2]  # unknown to this version
+
+# loud
+volume = 35 # + / -
+visualizer = \"vu\"
+shuffle = true
+repeat = \"disc\"
+"
+        );
+        let c = Config::load_from(&path);
+        assert_eq!(c.volume, 35);
+        assert!(c.shuffle);
+        assert_eq!(c.repeat, Repeat::Disc);
+        // No temp file left behind.
+        assert!(!path.with_file_name("config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn save_changes_keeps_comments_of_created_file() {
+        let tmp = TempDir::new("created");
+        let path = tmp.config();
+        Config::ensure_file(&path).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            theme: "Nord".into(),
+            visualizer: "discman".into(),
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            before
+                .replace("theme = \"hifi\"  ", "theme = \"Nord\"  ")
+                .replace("visualizer = \"spectrum\"", "visualizer = \"discman\"")
+        );
+        let c = Config::load_from(&path);
+        assert_eq!(c.theme, "Nord");
+        assert_eq!(c.visualizer, "discman");
+        assert_eq!(c.device, "/dev/sr0");
+    }
+
+    #[test]
+    fn save_changes_leaves_unparsable_file_alone() {
+        let tmp = TempDir::new("bad");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            volume: 10,
+            ..prev.clone()
+        };
+        // Not TOML at all, and valid TOML that is not a valid config.
+        for bad in ["volume = = 5\n[[[", "volume = \"loud\" # oops\n"] {
+            fs::write(&path, bad).unwrap();
+            let err = Config::save_changes(&path, &prev, &now).unwrap_err();
+            assert!(format!("{err:#}").contains("config.toml"), "{err:#}");
+            assert_eq!(fs::read(&path).unwrap(), bad.as_bytes());
+            assert!(!path.with_file_name("config.toml.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn save_changes_writes_nothing_without_a_change() {
+        let tmp = TempDir::new("same");
+        let path = tmp.config();
+        let s = Settings {
+            volume: 42,
+            ..Settings::default()
+        };
+        assert!(!Config::save_changes(&path, &s, &s.clone()).unwrap());
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        // An existing (even unparsable) file is not read or touched either.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "not [toml").unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!Config::save_changes(&path, &s, &s).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not [toml");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn save_changes_creates_missing_file_with_changed_keys() {
+        let tmp = TempDir::new("missing");
+        let path = tmp.config();
+        let prev = Settings::default();
+        let now = Settings {
+            volume: 55,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "volume = 55\n");
     }
 }
