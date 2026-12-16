@@ -582,7 +582,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
             "R",
             "rip disc (audio/game/movie)",
         ),
-        ("D", "demo: cycle disc type", "", ""),
+        ("m", "look metadata up again", "D", "demo: cycle disc type"),
     ];
     let w = 62.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));

@@ -41,8 +41,11 @@ you need read access to the drive (usually the
   Dracula — plus your own (see below).
 - **Metadata**: MusicBrainz lookup by disc ID (computed from the TOC per the
   MusicBrainz spec), gnudb/CDDB fallback, cached as JSON in `~/.cache/spndl/`
-  so each disc is fetched once. Offline or unknown discs show "Audio CD" /
-  "Track N". The UI never blocks on the network.
+  so each disc is fetched once. The album line shows the lookup state
+  ("looking up…", "retrying in N s…", "not found, m to retry"); network errors
+  are retried after 3 s, 10 s, 30 s, then every 60 s while the disc stays in,
+  and `m` looks the disc up again by hand, skipping the cache. Unknown discs
+  show "Audio CD" / "Track N". The UI never blocks on the network.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
 - **MPRIS**: media keys, `playerctl`, desktop widgets and anything else on
@@ -84,7 +87,7 @@ you need read access to the drive (usually the
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` | volume | `q` | quit |
 | `c` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `D` | demo: cycle disc type | | |
+| `m` | look metadata up again | `D` | demo: cycle disc type |
 
 ## Requirements
 
