@@ -129,7 +129,7 @@ impl App {
             order: Vec::new(),
             repeat: cfg.repeat,
             config_path,
-            saved: Settings::default(),
+            saved: cfg.settings(),
             jump: String::new(),
             last_seek: None,
             resume: ResumeStore::load(),
@@ -219,6 +219,11 @@ impl App {
             visualizer: self.viz.kind.name().to_string(),
             shuffle: self.shuffle,
             repeat: self.repeat,
+            // No App state for these yet; carried over from the last saved
+            // snapshot until the lyrics/cover features own them.
+            lyrics: self.saved.lyrics,
+            cover: self.saved.cover,
+            cover_renderer: self.saved.cover_renderer,
         }
     }
 
@@ -440,7 +445,7 @@ impl App {
     /// The `m` key: look the metadata up again, skipping the cache.
     fn manual_lookup(&mut self) {
         if self.demo {
-            self.set_status("demo: metadata is built in");
+            self.set_status("demo: metadata is fixed for this session");
             return;
         }
         let Some(disc) = self.disc.clone() else {
@@ -1201,6 +1206,7 @@ mod tests {
             year: None,
             tracks: Vec::new(),
             source: "musicbrainz".into(),
+            ..Default::default()
         }
     }
 

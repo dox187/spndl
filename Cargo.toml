@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "A flashy, full-featured audio-CD player for the terminal"
 license = "MIT"
+repository = "https://github.com/ghostfrogcherry/spndl"
 
 [dependencies]
 ratatui = "0.29"

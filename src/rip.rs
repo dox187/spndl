@@ -28,6 +28,7 @@ const DATA_SECTOR: u64 = 2048;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RipTarget {
     /// An audio or mixed-mode CD (the disc spndl can also play).
     AudioCd {

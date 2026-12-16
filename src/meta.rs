@@ -10,6 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::cd::{DiscInfo, LBA_OFFSET};
+use crate::net::{self, NetError};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrackMeta {
@@ -18,7 +19,7 @@ pub struct TrackMeta {
     pub artist: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscMeta {
     pub artist: String,
     pub album: String,
@@ -26,6 +27,17 @@ pub struct DiscMeta {
     pub tracks: Vec<TrackMeta>,
     /// Where this came from: "musicbrainz", "gnudb", "demo".
     pub source: String,
+    /// MusicBrainz release the metadata was taken from. Missing in cache files
+    /// written by older versions.
+    #[serde(default)]
+    pub release_id: Option<String>,
+    /// MusicBrainz release group of that release.
+    #[serde(default)]
+    pub release_group_id: Option<String>,
+    /// Every release of the disc with a front cover on the Cover Art Archive
+    /// (`cover-art-archive.front == true`), the chosen `release_id` first.
+    #[serde(default)]
+    pub cover_releases: Vec<String>,
 }
 
 /// Why a lookup produced no metadata. The distinction drives the retry policy:
@@ -107,21 +119,7 @@ pub fn spawn_lookup(disc: DiscInfo, tx: Sender<MetaEvent>, skip_cache: bool) {
 }
 
 fn cache_path(disc_id: &str) -> Option<PathBuf> {
-    let safe: String = disc_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Some(
-        dirs::cache_dir()?
-            .join("spndl")
-            .join(format!("{safe}.json")),
-    )
+    crate::cache::disc_meta_path(disc_id)
 }
 
 /// Cache first (unless `skip_cache`), then MusicBrainz, then gnudb.
@@ -138,6 +136,22 @@ pub fn lookup(disc: &DiscInfo, skip_cache: bool) -> Result<DiscMeta, LookupError
     )
 }
 
+/// Like `lookup`, but with a MusicBrainz disc-ID response that was already
+/// fetched (`--demo --disc-id` fetches it for the TOC), so MusicBrainz is not
+/// asked a second time. Cache, migration and gnudb fallback rules are the same.
+pub fn lookup_prefetched(
+    disc: &DiscInfo,
+    mb_json: &serde_json::Value,
+) -> Result<DiscMeta, LookupError> {
+    let cache = cache_path(&disc.disc_id);
+    lookup_with(
+        cache.as_deref(),
+        false,
+        || parse_musicbrainz(mb_json, disc),
+        || gnudb(disc),
+    )
+}
+
 /// The lookup logic with the cache location and both services injected, so it
 /// can be tested without a network or the real cache directory.
 fn lookup_with(
@@ -146,10 +160,31 @@ fn lookup_with(
     mb: impl FnOnce() -> Result<DiscMeta, LookupError>,
     gnudb: impl FnOnce() -> Result<DiscMeta, LookupError>,
 ) -> Result<DiscMeta, LookupError> {
+    let mut stale = None;
     if !skip_cache {
         if let Some(m) = cache.and_then(read_cache) {
-            return Ok(m);
+            if needs_release_ids(&m) {
+                // Cache entry from before release IDs were stored: ask
+                // MusicBrainz once more (below) instead of using it as is.
+                stale = Some(m);
+            } else {
+                return Ok(m);
+            }
         }
+    }
+    if let Some(old) = stale {
+        // Migration path (never falls through to gnudb): a fresh MusicBrainz
+        // answer replaces the entry; "not found" or a transport failure keeps
+        // the old entry valid.
+        return match mb() {
+            Ok(fresh) => {
+                if let Some(p) = cache {
+                    write_cache(p, &fresh);
+                }
+                Ok(fresh)
+            }
+            Err(_) => Ok(old),
+        };
     }
     let (result, cacheable) = combine(mb(), gnudb);
     if let (Ok(meta), true, Some(p)) = (&result, cacheable, cache) {
@@ -193,6 +228,11 @@ fn combine(
     }
 }
 
+/// A cached MusicBrainz entry written before release IDs were stored.
+fn needs_release_ids(m: &DiscMeta) -> bool {
+    m.source == "musicbrainz" && m.release_id.is_none()
+}
+
 fn read_cache(path: &Path) -> Option<DiscMeta> {
     let src = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&src).ok()
@@ -207,25 +247,16 @@ fn write_cache(path: &Path, meta: &DiscMeta) {
     }
 }
 
-/// Classify a ureq error: HTTP 404 is a definite "no match", everything else
-/// (other statuses, DNS, timeouts, TLS...) is a transport failure.
-fn classify_http(service: &str, e: ureq::Error) -> LookupError {
+/// Classify a request error: HTTP 404 is a definite "no match", everything
+/// else (other statuses, DNS, timeouts, TLS, bad bodies...) is a transport
+/// failure.
+fn classify_http(service: &str, e: NetError) -> LookupError {
     match e {
-        ureq::Error::Status(404, _) => LookupError::NotFound(format!("{service}: not found")),
-        ureq::Error::Status(code, _) => LookupError::Transport(format!("{service}: HTTP {code}")),
-        ureq::Error::Transport(t) => LookupError::Transport(format!("{service}: {t}")),
+        NetError::Status(404) => LookupError::NotFound(format!("{service}: not found")),
+        NetError::Status(code) => LookupError::Transport(format!("{service}: HTTP {code}")),
+        NetError::Transport(t) => LookupError::Transport(format!("{service}: {t}")),
+        NetError::Body(b) => LookupError::Transport(format!("{service}: bad response: {b}")),
     }
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "spndl/",
-            env!("CARGO_PKG_VERSION"),
-            " (terminal CD player)"
-        ))
-        .build()
 }
 
 // ---------------------------------------------------------------------------
@@ -250,17 +281,15 @@ fn artist_credit(v: &serde_json::Value) -> Option<String> {
 }
 
 fn musicbrainz(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
-    let url = format!(
-        "https://musicbrainz.org/ws/2/discid/{}?fmt=json&inc=artist-credits+recordings",
-        disc.disc_id
-    );
-    let resp = agent()
-        .get(&url)
-        .call()
-        .map_err(|e| classify_http("musicbrainz", e))?;
-    let v: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| LookupError::Transport(format!("musicbrainz: bad response: {e}")))?;
+    let url = format!("https://musicbrainz.org/ws/2/discid/{}", disc.disc_id);
+    let v = net::get_json(
+        &url,
+        &[
+            ("fmt", "json"),
+            ("inc", "artist-credits recordings release-groups"),
+        ],
+    )
+    .map_err(|e| classify_http("musicbrainz", e))?;
     parse_musicbrainz(&v, disc)
 }
 
@@ -326,12 +355,31 @@ fn parse_musicbrainz(v: &serde_json::Value, disc: &DiscInfo) -> Result<DiscMeta,
         return Err(not_found("no track list"));
     }
 
+    let release_id = release["id"].as_str().map(str::to_string);
+    let release_group_id = release["release-group"]["id"].as_str().map(str::to_string);
+    let has_front = |r: &serde_json::Value| r["cover-art-archive"]["front"].as_bool() == Some(true);
+    // Every release with a front cover; the chosen release goes first.
+    let mut cover_releases: Vec<String> = Vec::new();
+    if has_front(release) {
+        cover_releases.extend(release_id.clone());
+    }
+    for r in releases {
+        if let Some(id) = r["id"].as_str() {
+            if has_front(r) && !cover_releases.iter().any(|c| c == id) {
+                cover_releases.push(id.to_string());
+            }
+        }
+    }
+
     Ok(DiscMeta {
         artist: album_artist,
         album,
         year,
         tracks,
         source: "musicbrainz".into(),
+        release_id,
+        release_group_id,
+        cover_releases,
     })
 }
 
@@ -367,12 +415,7 @@ fn gnudb(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
 }
 
 fn http_text(url: &str) -> Result<String, LookupError> {
-    agent()
-        .get(url)
-        .call()
-        .map_err(|e| classify_http("gnudb", e))?
-        .into_string()
-        .map_err(|e| LookupError::Transport(format!("gnudb: bad response: {e}")))
+    net::get_text(url, &[]).map_err(|e| classify_http("gnudb", e))
 }
 
 /// Parse the answer to `cddb query`: the (genre, id) of the first match.
@@ -446,6 +489,7 @@ fn parse_gnudb_read(body: &str) -> Result<DiscMeta, LookupError> {
             })
             .collect(),
         source: "gnudb".into(),
+        ..Default::default()
     })
 }
 
@@ -464,6 +508,7 @@ mod tests {
                 artist: None,
             }],
             source: source.into(),
+            ..Default::default()
         }
     }
 
@@ -556,6 +601,116 @@ mod tests {
         assert_eq!(m.year.as_deref(), Some("1999"));
         assert_eq!(m.tracks[0].title, "One");
         assert_eq!(m.source, "musicbrainz");
+    }
+
+    fn mb_fixture() -> serde_json::Value {
+        serde_json::json!({ "releases": [
+            {
+                "id": "rel-a", "title": "Album", "date": "1999-05-01",
+                "artist-credit": [{ "name": "Band", "joinphrase": "" }],
+                "release-group": { "id": "rg-1" },
+                "cover-art-archive": { "front": false, "back": false },
+                "media": [{ "tracks": [{ "position": 1, "title": "One" }] }]
+            },
+            {
+                "id": "rel-b", "title": "Album", "date": "2000",
+                "release-group": { "id": "rg-1" },
+                "cover-art-archive": { "front": true },
+                "media": [{ "tracks": [{ "position": 1, "title": "One" }] }]
+            },
+            { "id": "rel-c", "cover-art-archive": { "front": true } },
+            { "id": "rel-d" }
+        ]})
+    }
+
+    #[test]
+    fn musicbrainz_ids_and_cover_releases_are_read() {
+        let m = parse_musicbrainz(&mb_fixture(), &disc()).unwrap();
+        assert_eq!(m.release_id.as_deref(), Some("rel-a"));
+        assert_eq!(m.release_group_id.as_deref(), Some("rg-1"));
+        // The chosen release has no front cover, so only qualifying ones.
+        assert_eq!(m.cover_releases, ["rel-b", "rel-c"]);
+
+        // Chosen release with a front cover goes first, without duplicates.
+        let mut v = mb_fixture();
+        v["releases"][0]["cover-art-archive"]["front"] = serde_json::json!(true);
+        let m = parse_musicbrainz(&v, &disc()).unwrap();
+        assert_eq!(m.cover_releases, ["rel-a", "rel-b", "rel-c"]);
+    }
+
+    #[test]
+    fn old_cache_json_without_new_fields_still_loads() {
+        let tmp = TempDir::new("oldjson");
+        let p = tmp.0.join("old.json");
+        std::fs::write(
+            &p,
+            r#"{"artist":"A","album":"B","year":null,
+                "tracks":[{"title":"T","artist":null}],"source":"musicbrainz"}"#,
+        )
+        .unwrap();
+        let m = read_cache(&p).unwrap();
+        assert_eq!(m.album, "B");
+        assert_eq!(m.release_id, None);
+        assert_eq!(m.release_group_id, None);
+        assert!(m.cover_releases.is_empty());
+    }
+
+    #[test]
+    fn old_musicbrainz_cache_is_migrated_once() {
+        let tmp = TempDir::new("migrate");
+        let p = tmp.0.join("disc.json");
+        write_cache(&p, &meta("musicbrainz"));
+
+        // Fresh answer overwrites the entry; gnudb is never asked.
+        let fresh = DiscMeta {
+            release_id: Some("rel-x".into()),
+            ..meta("musicbrainz")
+        };
+        let m = lookup_with(
+            Some(&p),
+            false,
+            || Ok(fresh),
+            || panic!("gnudb must not be asked"),
+        )
+        .unwrap();
+        assert_eq!(m.release_id.as_deref(), Some("rel-x"));
+        assert_eq!(read_cache(&p).unwrap().release_id.as_deref(), Some("rel-x"));
+
+        // Now complete: no further MusicBrainz call.
+        lookup_with(
+            Some(&p),
+            false,
+            || panic!("musicbrainz must not be asked"),
+            || panic!("gnudb must not be asked"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn old_musicbrainz_cache_survives_failed_migration() {
+        let tmp = TempDir::new("migfail");
+        let p = tmp.0.join("disc.json");
+        write_cache(&p, &meta("musicbrainz"));
+        for err in [tr("down"), nf("gone")] {
+            let m = lookup_with(
+                Some(&p),
+                false,
+                || Err(err),
+                || panic!("gnudb must not be asked"),
+            )
+            .unwrap();
+            assert_eq!(m.source, "musicbrainz");
+            assert_eq!(read_cache(&p).unwrap().release_id, None);
+        }
+        // Other sources are never migrated.
+        write_cache(&p, &meta("gnudb"));
+        lookup_with(
+            Some(&p),
+            false,
+            || panic!("musicbrainz must not be asked"),
+            || panic!("gnudb must not be asked"),
+        )
+        .unwrap();
     }
 
     #[test]
