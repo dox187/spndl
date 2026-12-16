@@ -802,16 +802,14 @@ mod tests {
     }
 
     fn harness_at(chunk: usize, dev_rate: u32) -> Harness {
+        harness_with(frame_factory(chunk), dev_rate)
+    }
+
+    fn harness_with(factory: SourceFactory, dev_rate: u32) -> Harness {
         let shared = Arc::new(Shared::new(100));
         let ring = Arc::new(Mutex::new(Ring::default()));
         let (etx, events) = channel();
-        let engine = Engine::new(
-            shared.clone(),
-            ring.clone(),
-            dev_rate,
-            etx,
-            frame_factory(chunk),
-        );
+        let engine = Engine::new(shared.clone(), ring.clone(), dev_rate, etx, factory);
         Harness {
             shared,
             ring,
@@ -1173,6 +1171,277 @@ mod tests {
         let buffered = h.ring.lock().unwrap().samples.len() / 2;
         render_n(&h, buffered + 2000);
         assert_eq!(h.shared.underrun_frames(), 2000);
+    }
+
+    // -- G10: whole path on a fake disc (TOC, run building, direct reads) ---
+
+    use crate::cd::drive::RAW_SECTOR_BYTES;
+    use crate::cd::{DiscInfo, TrackInfo, FRAMES_PER_SECTOR};
+
+    /// Disc frame `f` as a sample pair: L = f % 30000 + 1, R = f / 30000, so
+    /// every frame is unique and never (0, 0) (silence decodes to `None`).
+    fn disc_pcm(f: u64) -> (i16, i16) {
+        ((f % 30_000 + 1) as i16, (f / 30_000) as i16)
+    }
+
+    fn decode(l: f32, r: f32) -> Option<u64> {
+        let (l, r) = ((l * 32768.0).round() as u64, (r * 32768.0).round() as u64);
+        (l != 0).then(|| r * 30_000 + l - 1)
+    }
+
+    /// A drive over `disc_pcm`. Logs every read; sectors in `bad` fail.
+    struct FakeDisc {
+        bad: Vec<u32>,
+        reads: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl source::SectorDevice for FakeDisc {
+        fn read_sectors(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
+            let n = (buf.len() / RAW_SECTOR_BYTES) as u32;
+            self.reads.lock().unwrap().push((lba, n));
+            if (lba..lba + n).any(|s| self.bad.contains(&s)) {
+                anyhow::bail!("bad sector");
+            }
+            let first = lba as u64 * FRAMES_PER_SECTOR;
+            for (i, fr) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (l, r) = disc_pcm(first + i as u64);
+                fr[..2].copy_from_slice(&l.to_le_bytes());
+                fr[2..].copy_from_slice(&r.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    /// The production direct-read run source over a `FakeDisc`.
+    fn disc_factory(bad: Vec<u32>, reads: Arc<Mutex<Vec<(u32, u32)>>>) -> SourceFactory {
+        Box::new(move |spec: &PlaySpec, start_frame: u64| {
+            let SourceKind::Cd { start_lba, .. } = spec.kind else {
+                panic!("not a disc spec");
+            };
+            let dev = FakeDisc {
+                bad: bad.clone(),
+                reads: reads.clone(),
+            };
+            Ok(Box::new(source::direct_run(
+                dev,
+                start_lba,
+                &spec.segments,
+                start_frame,
+            )?) as Box<dyn source::AudioSource>)
+        })
+    }
+
+    fn toc(tracks: &[(u8, u32, u32, bool)]) -> DiscInfo {
+        let tracks: Vec<TrackInfo> = tracks
+            .iter()
+            .map(|&(number, start_lba, sectors, is_data)| TrackInfo {
+                number,
+                start_lba,
+                sectors,
+                is_data,
+            })
+            .collect();
+        DiscInfo {
+            lead_out_lba: tracks.last().map_or(0, |t| t.start_lba + t.sectors),
+            tracks,
+            disc_id: "test".into(),
+            cddb_id: 0,
+        }
+    }
+
+    /// The run the app plays from track `i` (`App::play_spec`, direct mode).
+    fn disc_spec(d: &DiscInfo, i: usize) -> Option<PlaySpec> {
+        let t = &d.tracks[i];
+        Some(PlaySpec {
+            kind: SourceKind::Cd {
+                device: "fake".into(),
+                start_lba: t.start_lba,
+                first_track: t.number,
+                paranoia: Paranoia::Off,
+            },
+            segments: crate::app::run_segments(d, i)?,
+        })
+    }
+
+    struct DiscPlay {
+        /// Decoded output frames from the first prime on (`None` = silence).
+        out: Vec<Option<u64>>,
+        /// Track index of every output frame (from the snapshot after it).
+        tracks: Vec<usize>,
+        /// Runs started (Plays sent).
+        runs: usize,
+    }
+
+    /// Play `d` from track `first` the way the app does in order: Continue
+    /// on, Play the run, and on `TrackEnded` Play the run of the next audio
+    /// track after the one that ended, until the disc is over. Renders one
+    /// frame at a time so every frame's track is known.
+    fn play_disc(h: &mut Harness, d: &DiscInfo, first: usize) -> DiscPlay {
+        h.engine.handle(Cmd::Continue(true));
+        h.engine.handle(Cmd::Play {
+            spec: disc_spec(d, first).unwrap(),
+            start_frame: 0,
+        });
+        let mut p = DiscPlay {
+            out: Vec::new(),
+            tracks: Vec::new(),
+            runs: 1,
+        };
+        let mut started = false;
+        for _ in 0..10_000_000usize {
+            while h.engine.step() {}
+            if let Ok(ev) = h.events.try_recv() {
+                assert!(matches!(ev, PlayerEvent::TrackEnded), "{ev:?}");
+                let last = h.shared.snapshot().track_index;
+                let next = (last + 1..d.tracks.len()).find(|&k| !d.tracks[k].is_data);
+                match next.and_then(|k| disc_spec(d, k)) {
+                    Some(spec) => {
+                        p.runs += 1;
+                        h.engine.handle(Cmd::Play {
+                            spec,
+                            start_frame: 0,
+                        });
+                    }
+                    None => return p,
+                }
+            }
+            started |= h.shared.primed.load(Relaxed);
+            if started {
+                let mut buf = [0f32; 2];
+                render(&h.shared, &h.ring, &mut buf, 2);
+                p.out.push(decode(buf[0], buf[1]));
+                p.tracks.push(h.shared.snapshot().track_index);
+            }
+        }
+        panic!("disc never ended");
+    }
+
+    fn frames_of(d: &DiscInfo, i: usize) -> std::ops::Range<u64> {
+        let t = &d.tracks[i];
+        t.start_lba as u64 * FRAMES_PER_SECTOR..(t.start_lba + t.sectors) as u64 * FRAMES_PER_SECTOR
+    }
+
+    /// Every logged read lies inside one of the half-open sector ranges `allowed`.
+    fn assert_reads_within(reads: &Mutex<Vec<(u32, u32)>>, allowed: &[(u32, u32)]) {
+        for &(lba, n) in reads.lock().unwrap().iter() {
+            assert!(
+                allowed.iter().any(|&(a, b)| a <= lba && lba + n <= b),
+                "read of sectors {lba}..{} outside the audio tracks",
+                lba + n
+            );
+        }
+    }
+
+    #[test]
+    fn run_ends_at_a_data_track_and_the_next_audio_track_follows() {
+        // Mixed-mode disc: audio 1-2, data 3, audio 4-5. Track 2 is shorter
+        // than the prime threshold. The first run is tracks 1-2 (gapless,
+        // no data sectors read), then the app plays the run 4-5.
+        let d = toc(&[
+            (1, 0, 40, false),
+            (2, 40, 3, false),
+            (3, 43, 50, true),
+            (4, 93, 30, false),
+            (5, 123, 20, false),
+        ]);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut h = harness_with(disc_factory(vec![], reads.clone()), SRC_RATE);
+        let p = play_disc(&mut h, &d, 0);
+        assert_eq!(p.runs, 2);
+        let got: Vec<u64> = p.out.iter().flatten().copied().collect();
+        let want: Vec<u64> = [0, 1, 3, 4]
+            .iter()
+            .flat_map(|&i| frames_of(&d, i))
+            .collect();
+        assert!(got == want, "played frames differ from the audio tracks");
+        // The first run is gapless: tracks 1 and 2 back to back from the
+        // first output frame, and the track switches with the sound.
+        let n01 = (43 * FRAMES_PER_SECTOR) as usize;
+        assert!(p.out[..n01].iter().all(|f| f.is_some()));
+        assert_eq!(p.tracks[n01 - 1], 1);
+        assert_eq!(p.tracks[(40 * FRAMES_PER_SECTOR) as usize - 1], 0);
+        assert_eq!(p.tracks[(40 * FRAMES_PER_SECTOR) as usize], 1);
+        assert_reads_within(&reads, &[(0, 43), (93, 143)]);
+        assert_eq!(h.shared.underrun_frames(), 0);
+        assert_eq!(snap(&h), (4, 20 * FRAMES_PER_SECTOR));
+    }
+
+    #[test]
+    fn cd_extra_run_plays_no_samples_from_the_session_gap() {
+        // CD-Extra: audio session 1-3, then the data session after an
+        // 11400-sector gap (read_toc already ended track 3 at the gap). One
+        // gapless run over the audio session, nothing of the gap is read or
+        // played, then the disc is over (the next track is data).
+        let d = toc(&[
+            (1, 0, 40, false),
+            (2, 40, 25, false),
+            (3, 65, 30, false),
+            (4, 95 + 11_400, 100, true),
+        ]);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut h = harness_with(disc_factory(vec![], reads.clone()), SRC_RATE);
+        let p = play_disc(&mut h, &d, 0);
+        assert_eq!(p.runs, 1);
+        let n = (95 * FRAMES_PER_SECTOR) as usize;
+        let want: Vec<Option<u64>> = (0..n as u64).map(Some).collect();
+        assert!(
+            p.out[..n] == want[..],
+            "the audio session is not one continuous read"
+        );
+        assert!(p.out[n..].iter().all(|f| f.is_none()));
+        assert_reads_within(&reads, &[(0, 95)]);
+        assert_eq!(h.shared.underrun_frames(), 0);
+        assert_eq!(snap(&h), (2, 30 * FRAMES_PER_SECTOR));
+    }
+
+    #[test]
+    fn read_error_inside_a_track_is_silence_of_the_same_length() {
+        // Sector 50 (inside track 2) is unreadable: its whole 26-sector chunk
+        // (sectors 26..52, which straddles the boundary at 40) is silence,
+        // the frame count is unchanged and the track switch stays at 40.
+        let d = toc(&[(1, 0, 40, false), (2, 40, 30, false)]);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut h = harness_with(disc_factory(vec![50], reads.clone()), SRC_RATE);
+        let p = play_disc(&mut h, &d, 0);
+        assert_eq!(p.runs, 1);
+        let sps = FRAMES_PER_SECTOR;
+        let n = (70 * sps) as usize;
+        let want: Vec<Option<u64>> = (0..n as u64)
+            .map(|f| (!(26 * sps..52 * sps).contains(&f)).then_some(f))
+            .collect();
+        assert!(p.out[..n] == want[..], "silence moved or changed length");
+        assert!(p.out[n..].iter().all(|f| f.is_none()));
+        assert_eq!(p.tracks[(40 * sps) as usize - 1], 0);
+        assert_eq!(p.tracks[(40 * sps) as usize], 1);
+        assert_eq!(snap(&h), (1, 30 * sps));
+        // A read error is silence from the source, not an underrun.
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn manual_skip_mid_run_is_immediate() {
+        // Next track pressed while later tracks are buffered: the new run
+        // replaces the ring at once, the old markers are gone, and the first
+        // frame after priming is the new track's first frame.
+        let mut h = harness(1000);
+        start(&mut h, true, 0, 0);
+        render_n(&h, 1234);
+        assert!(!h.ring.lock().unwrap().markers.is_empty());
+        h.engine.handle(Cmd::Play {
+            spec: run_spec(1),
+            start_frame: 0,
+        });
+        assert_eq!(snap(&h), (1, 0));
+        assert!(h.ring.lock().unwrap().markers.is_empty());
+        assert!(
+            render_n(&h, 64).iter().all(|&s| s == 0.0),
+            "old run still audible"
+        );
+        fill(&mut h);
+        let out = render_n(&h, DISC[1] as usize + 10);
+        assert!(out == ramp(disc_start(1), disc_start(2) + 10));
+        assert_eq!(snap(&h), (2, 10));
+        assert_eq!(h.shared.underrun_frames(), 0);
     }
 
     #[test]

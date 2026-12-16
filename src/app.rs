@@ -1027,7 +1027,7 @@ fn continue_run(shuffle: bool, repeat: Repeat) -> bool {
 /// every following one while it is audio, numbered consecutively and starting
 /// exactly where the previous one ends on the disc (a data track or the
 /// CD-Extra session gap ends the run). `None` for a data or missing track.
-fn run_segments(d: &DiscInfo, i: usize) -> Option<Vec<Segment>> {
+pub(crate) fn run_segments(d: &DiscInfo, i: usize) -> Option<Vec<Segment>> {
     let first = d.tracks.get(i)?;
     if first.is_data {
         return None;

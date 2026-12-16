@@ -20,8 +20,6 @@ pub enum Read {
     /// of `track_index` (the track that *starts* here). Returned once per
     /// boundary, with nothing written into the buffer. Never returned before
     /// the first segment or after the last one (that is `Eof`).
-    // The field is read by the engine (G4); until then nothing reads it.
-    #[allow(dead_code)]
     Boundary { track_index: usize },
     /// The whole run has been delivered.
     Eof,
@@ -445,20 +443,36 @@ pub fn create(spec: &PlaySpec, start_frame: u64) -> Result<Box<dyn AudioSource>>
                     start_frame,
                 )))
             } else {
-                let total: u64 = spec.segments.iter().map(|s| s.frames).sum();
-                let end_lba = u32::try_from(*start_lba as u64 + total / FRAMES_PER_SECTOR)
-                    .context("run extends past the addressable disc")?;
                 let file =
                     drive::open_for_audio(device).with_context(|| format!("open {device}"))?;
-                let reader = DirectReader::new(file, start_lba + skip as u32, end_lba);
-                Ok(Box::new(RunSource::new(
-                    reader,
+                Ok(Box::new(direct_run(
+                    file,
+                    *start_lba,
                     &spec.segments,
                     start_frame,
-                )))
+                )?))
             }
         }
     }
+}
+
+/// The direct-read source of a run on `dev`: one reader from the sector of
+/// `start_frame` (rounded down to a whole sector) in the first segment to the
+/// end of the last segment (`start_lba` + the run's TOC sectors), so nothing
+/// outside the run, such as a CD-Extra session gap, is ever read.
+pub(crate) fn direct_run<D: SectorDevice>(
+    dev: D,
+    start_lba: u32,
+    segments: &[Segment],
+    start_frame: u64,
+) -> Result<RunSource<DirectReader<D>>> {
+    let first = *segments.first().context("empty play spec")?;
+    let skip = (start_frame / FRAMES_PER_SECTOR).min(first.frames / FRAMES_PER_SECTOR);
+    let total: u64 = segments.iter().map(|s| s.frames).sum();
+    let end_lba = u32::try_from(start_lba as u64 + total / FRAMES_PER_SECTOR)
+        .context("run extends past the addressable disc")?;
+    let reader = DirectReader::new(dev, start_lba + skip as u32, end_lba);
+    Ok(RunSource::new(reader, segments, skip * FRAMES_PER_SECTOR))
 }
 
 #[cfg(test)]
