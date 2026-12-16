@@ -154,7 +154,8 @@ impl App {
             should_quit: false,
         };
         // The engine defaults to "stop at the next boundary"; tell it the
-        // actual sequencing mode (shuffle off, repeat off: play on).
+        // actual sequencing mode, which comes from the saved shuffle/repeat
+        // settings (shuffle off and repeat not one-track: play on).
         app.sync_continue();
         // Plain playback reads the drive directly; only verified playback
         // (paranoia = overlap/full) needs the external binary.
