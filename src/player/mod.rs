@@ -8,7 +8,9 @@
 pub mod source;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -186,7 +188,7 @@ impl Resampler {
             out.extend_from_slice(input);
             return;
         }
-        for fr in input.chunks_exact(2) {
+        for fr in input.as_chunks::<2>().0 {
             let cur = (fr[0], fr[1]);
             if !self.primed {
                 self.primed = true;
@@ -406,8 +408,7 @@ fn run_engine(rx: Receiver<Cmd>, etx: Sender<PlayerEvent>, shared: Arc<Shared>) 
                     }
                 }
                 hungry = got && room && !eof && src.is_some();
-                if !shared.primed.load(Relaxed)
-                    && (eof || ring.lock().unwrap().len() >= prime_cap)
+                if !shared.primed.load(Relaxed) && (eof || ring.lock().unwrap().len() >= prime_cap)
                 {
                     shared.primed.store(true, Relaxed);
                 }

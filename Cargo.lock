@@ -1781,6 +1781,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "toml",
+ "toml_edit 0.22.27",
  "ureq",
  "zbus",
 ]

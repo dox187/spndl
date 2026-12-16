@@ -24,38 +24,7 @@ use crate::theme::{self, Theme};
 use crate::ui;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Repeat {
-    Off,
-    Track,
-    Disc,
-}
-
-impl Repeat {
-    pub fn next(self) -> Self {
-        match self {
-            Repeat::Off => Repeat::Track,
-            Repeat::Track => Repeat::Disc,
-            Repeat::Disc => Repeat::Off,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Repeat::Off => "off",
-            Repeat::Track => "track",
-            Repeat::Disc => "disc",
-        }
-    }
-
-    pub fn mpris_label(self) -> &'static str {
-        match self {
-            Repeat::Off => "None",
-            Repeat::Track => "Track",
-            Repeat::Disc => "Playlist",
-        }
-    }
-}
+pub use crate::config::Repeat;
 
 /// The rip overlay: choosing a method, or watching a running job.
 pub struct RipPanel {
