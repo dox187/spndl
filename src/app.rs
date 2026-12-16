@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, MetaEvent};
 use crate::mpris::{self, MprisCmd, NowPlaying};
-use crate::player::{Cmd, Paranoia, PlaySpec, Player, State, SRC_RATE};
+use crate::player::{Cmd, Paranoia, PlaySpec, Player, Segment, SourceKind, State, SRC_RATE};
 use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
@@ -549,25 +549,31 @@ impl App {
 
     // -- transport ---------------------------------------------------------
 
+    /// The run starting at track `i`.
+    ///
+    /// Skeleton (pre-G6): a run of just that one track.
     fn play_spec(&self, i: usize) -> Option<PlaySpec> {
         let d = self.disc.as_ref()?;
         let t = d.tracks.get(i)?;
         if t.is_data {
             return None;
         }
-        Some(if self.demo {
-            PlaySpec::Demo {
-                seed: i as u64,
-                total_frames: t.total_frames(),
-            }
+        let kind = if self.demo {
+            SourceKind::Demo
         } else {
-            PlaySpec::Cd {
+            SourceKind::Cd {
                 device: self.device.clone(),
-                track: t.number,
                 start_lba: t.start_lba,
-                sectors: t.sectors,
+                first_track: t.number,
                 paranoia: self.paranoia,
             }
+        };
+        Some(PlaySpec {
+            kind,
+            segments: vec![Segment {
+                track_index: i,
+                frames: t.total_frames(),
+            }],
         })
     }
 
@@ -582,11 +588,7 @@ impl App {
             return;
         };
         self.pending_resume = None;
-        self.player.send(Cmd::Play {
-            spec,
-            track_index: i,
-            start_frame,
-        });
+        self.player.send(Cmd::Play { spec, start_frame });
         self.current = Some(i);
         self.selected = i;
     }

@@ -15,6 +15,15 @@ use crate::demo;
 pub enum Read {
     /// Frames written into the buffer (0 = nothing available right now, try again).
     Data(usize),
+    /// A track boundary inside the run: every frame handed out before this
+    /// belongs to the previous segment, every frame after it to the segment
+    /// of `track_index` (the track that *starts* here). Returned once per
+    /// boundary, with nothing written into the buffer. Never returned before
+    /// the first segment or after the last one (that is `Eof`).
+    // Constructed by the run sources of G3; until then only by tests.
+    #[allow(dead_code)]
+    Boundary { track_index: usize },
+    /// The whole run has been delivered.
     Eof,
 }
 
@@ -258,37 +267,73 @@ impl Drop for ParanoiaSource {
 
 // ---------------------------------------------------------------------------
 
+/// One track of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// Index into `DiscInfo::tracks` (not the TOC track number).
+    pub track_index: usize,
+    /// Length of the whole track in 44.1 kHz frames, from the TOC
+    /// (`TrackInfo::total_frames()`). Authoritative: a source delivers exactly
+    /// this many frames per segment (minus `start_frame` for the first one),
+    /// padding with silence if the medium delivers less.
+    pub frames: u64,
+}
+
+/// Where a run's audio comes from.
 #[derive(Clone, Debug)]
-pub enum PlaySpec {
-    Demo {
-        seed: u64,
-        total_frames: u64,
-    },
+pub enum SourceKind {
+    /// Demo synth: segment `k` is `demo::sample(segments[k].track_index, f)`.
+    Demo,
     Cd {
         device: String,
-        track: u8,
-        /// Absolute start LBA and length of the track, from the TOC.
+        /// Absolute LBA where the first segment (its index 01) starts.
         start_lba: u32,
-        sectors: u32,
+        /// TOC track number of the first segment. The segments are contiguous
+        /// audio tracks, so segment `k` is TOC track `first_track + k`.
+        first_track: u8,
         paranoia: Paranoia,
     },
 }
 
+/// A run: the starting track plus the audio tracks that follow it without a
+/// break on the disc (each segment starts at the sector where the previous one
+/// ends). Always at least one segment.
+#[derive(Clone, Debug)]
+pub struct PlaySpec {
+    pub kind: SourceKind,
+    pub segments: Vec<Segment>,
+}
+
+impl PlaySpec {
+    /// Track index of the first segment (where playback starts).
+    pub fn first_track_index(&self) -> usize {
+        self.segments.first().map(|s| s.track_index).unwrap_or(0)
+    }
+}
+
+/// Open a source for `spec`, starting `start_frame` frames into the first
+/// segment.
+///
+/// Skeleton (pre-G3): only the first segment is played and the source ends
+/// with `Eof` at its end; later segments are ignored.
 pub fn create(spec: &PlaySpec, start_frame: u64) -> Result<Box<dyn AudioSource>> {
-    match spec {
-        PlaySpec::Demo { seed, total_frames } => {
-            Ok(Box::new(DemoSource::new(*seed, start_frame, *total_frames)))
-        }
-        PlaySpec::Cd {
+    let first = *spec.segments.first().context("empty play spec")?;
+    match &spec.kind {
+        SourceKind::Demo => Ok(Box::new(DemoSource::new(
+            first.track_index as u64,
+            start_frame,
+            first.frames,
+        ))),
+        SourceKind::Cd {
             device,
-            track,
             start_lba,
-            sectors,
+            first_track,
             paranoia,
         } => {
-            let skip = ((start_frame / FRAMES_PER_SECTOR) as u32).min(*sectors);
+            let sectors = (first.frames / FRAMES_PER_SECTOR) as u32;
+            let skip = ((start_frame / FRAMES_PER_SECTOR) as u32).min(sectors);
             Ok(if paranoia.uses_cdparanoia() {
-                Box::new(ParanoiaSource::new(device, *track, skip, *paranoia)?)
+                Box::new(ParanoiaSource::new(device, *first_track, skip, *paranoia)?)
             } else {
                 Box::new(DirectSource::new(
                     device,
