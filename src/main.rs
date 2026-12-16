@@ -22,6 +22,8 @@ USAGE:
 
 OPTIONS:
     --demo             play a built-in demo disc (no drive or disc needed)
+    --disc-id ID       with --demo: use the track lengths and metadata of a real
+                       MusicBrainz disc ID (needs network; the sound stays synthetic)
     -d, --device PATH  CD device (default: /dev/sr0, or `device` in config)
     -h, --help         show this help
     -V, --version      show version
@@ -33,10 +35,17 @@ Config: ~/.config/spndl/config.toml   Themes: ~/.config/spndl/themes/*.toml
 fn main() -> Result<()> {
     let mut demo = false;
     let mut device: Option<String> = None;
+    let mut disc_id: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--demo" => demo = true,
+            "--disc-id" => {
+                disc_id = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("{a} needs a MusicBrainz disc ID"))?,
+                )
+            }
             "-d" | "--device" => {
                 device = Some(
                     args.next()
@@ -56,6 +65,17 @@ fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
+    }
+
+    // --disc-id: build the demo disc from a real MusicBrainz disc ID. Done before
+    // the terminal is taken over so a failure prints a plain error.
+    if let Some(id) = &disc_id {
+        if !demo {
+            eprintln!("spndl: --disc-id only works together with --demo (try --help)");
+            std::process::exit(2);
+        }
+        eprintln!("spndl: fetching disc {id} from MusicBrainz…");
+        demo::set_real_disc(demo::fetch_real_disc(id)?);
     }
 
     // Create a commented default config on first run, then read it. A failure

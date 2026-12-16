@@ -2,11 +2,18 @@
 //! transport, visualizers, themes — works with no drive attached.
 
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
+use anyhow::{anyhow, bail, Context, Result};
+
+use crate::cache;
+use crate::cd::discid::cddb_disc_id;
 use crate::cd::{
-    DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, SECTORS_PER_SECOND,
+    DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, LBA_OFFSET,
+    SECTORS_PER_SECOND,
 };
-use crate::meta::{DiscMeta, TrackMeta};
+use crate::meta::{self, DiscMeta, TrackMeta};
+use crate::net;
 
 pub const DEMO_DISC_ID: &str = "demo";
 
@@ -23,7 +30,135 @@ const TRACKS: &[(&str, u32)] = &[
     ("Slow Rewind (Reprise)", 372),
 ];
 
+/// A demo disc whose table of contents and metadata come from a real
+/// MusicBrainz disc ID (`--demo --disc-id`). The sound stays the synthesizer.
+pub struct RealDemoDisc {
+    pub disc: DiscInfo,
+    pub meta: DiscMeta,
+}
+
+static REAL_DISC: OnceLock<RealDemoDisc> = OnceLock::new();
+
+/// Make `disc_info()` and `metadata()` answer with `real` for the rest of the
+/// process. Only the first call has an effect.
+pub fn set_real_disc(real: RealDemoDisc) {
+    let _ = REAL_DISC.set(real);
+}
+
+/// Build the demo disc for a MusicBrainz disc ID: fetch the TOC from MusicBrainz,
+/// then the disc metadata through the normal lookup (cache, MusicBrainz, gnudb).
+/// If only the metadata lookup fails, placeholder titles are used so the demo
+/// disc still plays.
+pub fn fetch_real_disc(disc_id: &str) -> Result<RealDemoDisc> {
+    if disc_id.is_empty() || cache::sanitize(disc_id) != disc_id {
+        bail!("`{disc_id}` is not a valid MusicBrainz disc ID");
+    }
+    let url = format!("https://musicbrainz.org/ws/2/discid/{disc_id}");
+    let json = net::get_json(
+        &url,
+        &[
+            ("fmt", "json"),
+            ("inc", "artist-credits recordings release-groups"),
+        ],
+    )
+    .with_context(|| format!("MusicBrainz lookup of disc ID {disc_id}"))?;
+    let disc = disc_from_musicbrainz_toc(&json, disc_id)?;
+
+    // MusicBrainz asks for at most about one request per second; the lookup
+    // below asks again unless the answer is already cached.
+    if !cache::disc_meta_path(disc_id).is_some_and(|p| p.exists()) {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let meta = match meta::lookup(&disc, false) {
+        Ok(m) if m.tracks.len() == disc.tracks.len() => m,
+        Ok(m) => {
+            eprintln!(
+                "spndl: metadata has {} tracks but the TOC has {}; using placeholder titles",
+                m.tracks.len(),
+                disc.tracks.len()
+            );
+            placeholder_meta(&disc)
+        }
+        Err(e) => {
+            eprintln!("spndl: metadata lookup failed ({e}); using placeholder titles");
+            placeholder_meta(&disc)
+        }
+    };
+    Ok(RealDemoDisc { disc, meta })
+}
+
+fn placeholder_meta(disc: &DiscInfo) -> DiscMeta {
+    DiscMeta {
+        artist: "Unknown Artist".into(),
+        album: disc.disc_id.clone(),
+        tracks: (1..=disc.tracks.len())
+            .map(|n| TrackMeta {
+                title: format!("Track {n}"),
+                artist: None,
+            })
+            .collect(),
+        source: "demo".into(),
+        ..Default::default()
+    }
+}
+
+/// Turn the top-level `offsets` (absolute track start sectors, including the
+/// 150-sector lead-in) and `sectors` (absolute lead-out sector) of a MusicBrainz
+/// disc ID response into a `DiscInfo`. Track lengths are the differences between
+/// consecutive offsets; the last track runs up to the lead-out.
+pub fn disc_from_musicbrainz_toc(v: &serde_json::Value, disc_id: &str) -> Result<DiscInfo> {
+    let offsets: Vec<u32> = v["offsets"]
+        .as_array()
+        .ok_or_else(|| anyhow!("musicbrainz response has no `offsets` list"))?
+        .iter()
+        .map(|o| {
+            o.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| anyhow!("musicbrainz `offsets` holds a non-numeric entry"))
+        })
+        .collect::<Result<_>>()?;
+    let lead_out = v["sectors"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("musicbrainz response has no numeric `sectors`"))?;
+    if offsets.is_empty() || offsets.len() > 99 {
+        bail!("musicbrainz returned {} track offsets", offsets.len());
+    }
+    if offsets[0] < LBA_OFFSET {
+        bail!("first track offset {} is inside the lead-in", offsets[0]);
+    }
+    let strictly_increasing = offsets.windows(2).all(|w| w[0] < w[1]);
+    if !strictly_increasing || *offsets.last().unwrap() >= lead_out {
+        bail!("musicbrainz offsets are not increasing up to the lead-out");
+    }
+
+    let tracks: Vec<TrackInfo> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = offsets.get(i + 1).copied().unwrap_or(lead_out);
+            TrackInfo {
+                number: (i + 1) as u8,
+                start_lba: start - LBA_OFFSET,
+                sectors: end - start,
+                is_data: false,
+            }
+        })
+        .collect();
+    let lead_out_lba = lead_out - LBA_OFFSET;
+    let starts: Vec<u32> = tracks.iter().map(|t| t.start_lba).collect();
+    Ok(DiscInfo {
+        cddb_id: cddb_disc_id(&starts, lead_out_lba),
+        tracks,
+        lead_out_lba,
+        disc_id: disc_id.into(),
+    })
+}
+
 pub fn disc_info() -> DiscInfo {
+    if let Some(real) = REAL_DISC.get() {
+        return real.disc.clone();
+    }
     let mut tracks = Vec::with_capacity(TRACKS.len());
     let mut lba = 0u32;
     for (i, (_, secs)) in TRACKS.iter().enumerate() {
@@ -45,6 +180,9 @@ pub fn disc_info() -> DiscInfo {
 }
 
 pub fn metadata() -> DiscMeta {
+    if let Some(real) = REAL_DISC.get() {
+        return real.meta.clone();
+    }
     DiscMeta {
         artist: "Neon Ghost Choir".into(),
         album: "Polychrome Nights".into(),
@@ -222,6 +360,74 @@ mod tests {
         let last = d.tracks.last().unwrap();
         assert_eq!(last.start_lba + last.sectors, d.lead_out_lba);
         assert_eq!(d.tracks.len(), metadata().tracks.len());
+    }
+
+    /// Shape of the top-level TOC fields of a MusicBrainz disc ID response
+    /// (releases omitted): 3 tracks, 150-sector lead-in included in the offsets.
+    const TOC_FIXTURE: &str = r#"{
+        "id": "FIXTURE-DISC-ID-0000000000-",
+        "offset-count": 3,
+        "offsets": [150, 18150, 47400],
+        "sectors": 75000,
+        "releases": []
+    }"#;
+
+    #[test]
+    fn toc_offsets_become_track_lengths() {
+        let v: serde_json::Value = serde_json::from_str(TOC_FIXTURE).unwrap();
+        let d = disc_from_musicbrainz_toc(&v, "FIXTURE-DISC-ID-0000000000-").unwrap();
+        assert_eq!(d.disc_id, "FIXTURE-DISC-ID-0000000000-");
+        assert_eq!(d.lead_out_lba, 74_850);
+        let got: Vec<(u8, u32, u32)> = d
+            .tracks
+            .iter()
+            .map(|t| (t.number, t.start_lba, t.sectors))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, 0, 18_000), (2, 18_000, 29_250), (3, 47_250, 27_600)]
+        );
+        assert!(d.tracks.iter().all(|t| !t.is_data));
+        // Contiguous, ending exactly at the lead-out.
+        let last = d.tracks.last().unwrap();
+        assert_eq!(last.start_lba + last.sectors, d.lead_out_lba);
+        // The disc length matches the MusicBrainz sectors minus the lead-in.
+        assert_eq!(d.total_secs(), 74_850 / 75);
+        assert_eq!(d.tracks[0].duration_secs(), 240);
+        assert_ne!(d.cddb_id, 0);
+    }
+
+    #[test]
+    fn toc_rejects_bad_responses() {
+        let bad = [
+            r#"{"sectors": 1000}"#,
+            r#"{"offsets": [150]}"#,
+            r#"{"offsets": [], "sectors": 1000}"#,
+            r#"{"offsets": [10, 500], "sectors": 1000}"#,
+            r#"{"offsets": [150, 150], "sectors": 1000}"#,
+            r#"{"offsets": [150, 900], "sectors": 900}"#,
+            r#"{"offsets": [150, "x"], "sectors": 900}"#,
+        ];
+        for b in bad {
+            let v: serde_json::Value = serde_json::from_str(b).unwrap();
+            assert!(disc_from_musicbrainz_toc(&v, "id").is_err(), "{b}");
+        }
+    }
+
+    #[test]
+    fn placeholder_meta_matches_track_count() {
+        let v: serde_json::Value = serde_json::from_str(TOC_FIXTURE).unwrap();
+        let d = disc_from_musicbrainz_toc(&v, "id").unwrap();
+        let m = placeholder_meta(&d);
+        assert_eq!(m.tracks.len(), 3);
+        assert_eq!(m.tracks[1].title, "Track 2");
+    }
+
+    #[test]
+    fn fetch_rejects_unsafe_disc_ids_without_network() {
+        for id in ["", "a/b", "x?y=1", "a b", "../x"] {
+            assert!(fetch_real_disc(id).is_err(), "{id}");
+        }
     }
 
     #[test]
