@@ -281,6 +281,83 @@ pub fn lyrics(track: usize) -> LyricsState {
     })
 }
 
+/// Side of the demo cover in pixels.
+pub const COVER_SIZE: u32 = 512;
+
+/// The demo disc's cover, drawn in code (gradient sky, striped sun, grid),
+/// so every renderer has a picture without network.
+pub fn cover() -> image::RgbImage {
+    let size = COVER_SIZE as f32;
+    let horizon = 0.62_f32;
+    let mut img = image::RgbImage::new(COVER_SIZE, COVER_SIZE);
+    for (px, py, pixel) in img.enumerate_pixels_mut() {
+        let x = (px as f32 + 0.5) / size;
+        let y = (py as f32 + 0.5) / size;
+        let rgb = if y < horizon {
+            cover_sky(x, y, horizon)
+        } else {
+            cover_ground(x, y, horizon)
+        };
+        *pixel = image::Rgb(rgb);
+    }
+    img
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn to_u8(c: [f32; 3]) -> [u8; 3] {
+    [
+        c[0].round().clamp(0.0, 255.0) as u8,
+        c[1].round().clamp(0.0, 255.0) as u8,
+        c[2].round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Sky gradient (deep violet to magenta) with a striped sun over it.
+fn cover_sky(x: f32, y: f32, horizon: f32) -> [u8; 3] {
+    let t = y / horizon;
+    let mut c = lerp3([18.0, 8.0, 56.0], [255.0, 64.0, 140.0], t * t);
+    let (cx, cy, r) = (0.5_f32, 0.40_f32, 0.26_f32);
+    let (dx, dy) = (x - cx, y - cy);
+    if dx * dx + dy * dy <= r * r {
+        // Stripes widen toward the bottom of the sun; the top half stays solid.
+        let k = (y - (cy - r)) / (2.0 * r); // 0 at the top of the sun, 1 at the bottom
+        let solid = k < 0.45;
+        let period = 0.045_f32;
+        let phase = ((y - cy) / period).rem_euclid(1.0);
+        let gap = ((k - 0.45) / 0.55).clamp(0.0, 1.0) * 0.6;
+        if solid || phase >= gap {
+            c = lerp3([255.0, 226.0, 80.0], [255.0, 96.0, 120.0], k);
+        }
+    }
+    to_u8(c)
+}
+
+/// Dark floor with a perspective grid receding to the horizon.
+fn cover_ground(x: f32, y: f32, horizon: f32) -> [u8; 3] {
+    let depth = (y - horizon) / (1.0 - horizon); // 0 at the horizon, 1 at the bottom
+    let base = lerp3([60.0, 16.0, 110.0], [10.0, 4.0, 32.0], depth);
+    // Horizontal lines bunch up near the horizon (perspective).
+    let z = 1.0 / (depth + 0.08);
+    let row = (z * 1.5).rem_euclid(1.0);
+    // Vertical lines fan out from a vanishing point at the horizon centre.
+    let col = ((x - 0.5) * z * 2.0).rem_euclid(1.0);
+    let line_w = 0.07 + 0.05 * (1.0 - depth);
+    let on_line = row < line_w || col < line_w * 0.6;
+    if on_line {
+        to_u8(lerp3(base, [0.0, 230.0, 255.0], 0.9 - 0.4 * depth))
+    } else {
+        to_u8(base)
+    }
+}
+
 /// Fake data discs so the rip panel is demoable too (cycle with `D`).
 const DEMO_DATA: &[(DataKind, &str, u64)] = &[
     (DataKind::DataCd, "STARFALL_ARCADE", 681_574_400),
@@ -502,6 +579,30 @@ mod tests {
             assert_eq!(l.current_line(next - 1), Some(i));
         }
         assert_eq!(l.current_line(i64::MAX / 2), Some(l.lines.len() - 1));
+    }
+
+    #[test]
+    fn cover_has_the_declared_size() {
+        let img = cover();
+        assert_eq!((img.width(), img.height()), (COVER_SIZE, COVER_SIZE));
+    }
+
+    #[test]
+    fn cover_is_varied_and_deterministic() {
+        let a = cover();
+        let mut colours = std::collections::HashSet::new();
+        for p in a.pixels() {
+            colours.insert(p.0);
+        }
+        assert!(
+            colours.len() > 64,
+            "only {} distinct colours",
+            colours.len()
+        );
+        // Sky, sun and floor all differ.
+        assert_ne!(a.get_pixel(10, 10), a.get_pixel(256, 205));
+        assert_ne!(a.get_pixel(256, 205), a.get_pixel(256, 500));
+        assert_eq!(a, cover());
     }
 
     #[test]

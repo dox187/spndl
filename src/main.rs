@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod cd;
 mod config;
+mod cover;
 mod demo;
 mod lyrics;
 mod meta;
@@ -94,8 +95,19 @@ fn main() -> Result<()> {
     let device = device.unwrap_or_else(|| cfg.device.clone());
 
     let terminal = ratatui::init();
+    // Kitty images outlive the process unless deleted: the panic hook does it
+    // before ratatui's own hook restores the terminal.
+    let restore_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ui::kitty::emergency_cleanup();
+        restore_hook(info);
+    }));
+    // Raw mode is on and the event loop has not started, so the terminal's
+    // answer to the kitty query cannot reach crossterm's reader.
+    let detection = ui::kitty::detect();
     let result = app::App::new(cfg, device, demo, config_path)
         .with_status(startup_note)
+        .with_kitty(detection)
         .run(terminal);
     ratatui::restore();
     result

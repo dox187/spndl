@@ -97,6 +97,7 @@ you need read access to the drive (usually the
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` | volume | `q` | quit |
 | `c` | resume saved position | `R` | rip disc (audio / game / movie) |
+| `a` | cover on / off | `A` | next cover renderer (kitty / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
 
 ## Requirements
