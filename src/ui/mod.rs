@@ -1,6 +1,7 @@
 //! All rendering. The layout: now-playing + visualizer on the left, track list
 //! on the right, one status line at the bottom, overlays on top.
 
+pub mod lyrics;
 pub mod platformer;
 pub mod viz;
 

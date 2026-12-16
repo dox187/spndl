@@ -3,6 +3,7 @@ mod cache;
 mod cd;
 mod config;
 mod demo;
+mod lyrics;
 mod meta;
 mod mpris;
 mod net;

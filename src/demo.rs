@@ -12,6 +12,7 @@ use crate::cd::{
     DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, LBA_OFFSET,
     SECTORS_PER_SECOND,
 };
+use crate::lyrics::LyricsState;
 use crate::meta::{self, DiscMeta, TrackMeta};
 use crate::net;
 
@@ -194,6 +195,13 @@ pub fn metadata() -> DiscMeta {
         source: "demo".into(),
         ..Default::default()
     }
+}
+
+/// Lyrics of demo track `track` (0-based index, the same one the synth is
+/// seeded with), so every pane state can be shown offline. Stub until L7.
+#[allow(dead_code)] // wired in by the App integration step
+pub fn lyrics(_track: usize) -> LyricsState {
+    LyricsState::NotFound
 }
 
 /// Fake data discs so the rip panel is demoable too (cycle with `D`).
