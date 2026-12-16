@@ -67,6 +67,49 @@ impl Repeat {
     }
 }
 
+/// Cover renderer. Stored in the config as
+/// `cover_renderer = "auto" | "kitty" | "braille" | "ascii"`; an unknown
+/// value reads as `Auto` instead of failing the whole file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(from = "String")]
+pub enum CoverRenderer {
+    /// Kitty graphics if the terminal supports it, otherwise braille.
+    #[default]
+    Auto,
+    Kitty,
+    Braille,
+    Ascii,
+}
+
+impl From<String> for CoverRenderer {
+    fn from(s: String) -> Self {
+        CoverRenderer::from_name(&s).unwrap_or_default()
+    }
+}
+
+impl CoverRenderer {
+    /// Name shown in the status line; also the value written to the config.
+    pub fn label(self) -> &'static str {
+        match self {
+            CoverRenderer::Auto => "auto",
+            CoverRenderer::Kitty => "kitty",
+            CoverRenderer::Braille => "braille",
+            CoverRenderer::Ascii => "ascii",
+        }
+    }
+
+    /// Case-insensitive inverse of [`CoverRenderer::label`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(CoverRenderer::Auto),
+            "kitty" => Some(CoverRenderer::Kitty),
+            "braille" => Some(CoverRenderer::Braille),
+            "ascii" => Some(CoverRenderer::Ascii),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -89,6 +132,15 @@ pub struct Config {
     pub shuffle: bool,
     /// Repeat mode: "off" | "track" | "disc".
     pub repeat: Repeat,
+    /// Lyrics pane shown; lookups happen only while it is shown.
+    pub lyrics: bool,
+    /// Cover shown; false also means nothing is downloaded.
+    pub cover: bool,
+    /// Cover renderer: "auto" | "kitty" | "braille" | "ascii".
+    pub cover_renderer: CoverRenderer,
+    /// Global lyrics sync offset in milliseconds (positive: lyrics later).
+    /// Set by hand only; never written back by the app.
+    pub lyrics_offset_ms: i32,
 }
 
 impl Default for Config {
@@ -103,6 +155,10 @@ impl Default for Config {
             paranoia: "off".into(),
             shuffle: false,
             repeat: Repeat::Off,
+            lyrics: false,
+            cover: true,
+            cover_renderer: CoverRenderer::Auto,
+            lyrics_offset_ms: 0,
         }
     }
 }
@@ -112,7 +168,10 @@ impl Default for Config {
 /// - `theme`: the resolved theme's display name (`Theme::name`), which
 ///   `theme::find_theme` matches exactly on the next start;
 /// - `visualizer`: `VizKind::name()`;
-/// - `volume`: 0-100.
+/// - `volume`: 0-100;
+/// - `cover_renderer`: `CoverRenderer::label`.
+///
+/// `lyrics_offset_ms` is absent too: it is set by hand only.
 ///
 /// `device` is deliberately absent: it can come from `-d` on the command line
 /// and is never written.
@@ -123,6 +182,9 @@ pub struct Settings {
     pub visualizer: String,
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub lyrics: bool,
+    pub cover: bool,
+    pub cover_renderer: CoverRenderer,
 }
 
 impl Default for Settings {
@@ -174,6 +236,9 @@ impl Config {
             visualizer: self.visualizer.clone(),
             shuffle: self.shuffle,
             repeat: self.repeat,
+            lyrics: self.lyrics,
+            cover: self.cover,
+            cover_renderer: self.cover_renderer,
         }
     }
 
@@ -239,6 +304,15 @@ impl Config {
         if prev.repeat != now.repeat {
             set_key(&mut doc, "repeat", now.repeat.label());
         }
+        if prev.lyrics != now.lyrics {
+            set_key(&mut doc, "lyrics", now.lyrics);
+        }
+        if prev.cover != now.cover {
+            set_key(&mut doc, "cover", now.cover);
+        }
+        if prev.cover_renderer != now.cover_renderer {
+            set_key(&mut doc, "cover_renderer", now.cover_renderer.label());
+        }
 
         write_atomic(path, doc.to_string().as_bytes())?;
         Ok(true)
@@ -252,7 +326,7 @@ const COMMENT_COLUMN: usize = 26;
 /// each with a comment naming the key that changes it (or what it is for).
 fn default_file_contents() -> String {
     let d = Config::default();
-    let entries: [(&str, Value, &str); 9] = [
+    let entries: [(&str, Value, &str); 13] = [
         (
             "device",
             d.device.as_str().into(),
@@ -274,6 +348,26 @@ fn default_file_contents() -> String {
         ),
         ("shuffle", d.shuffle.into(), "s"),
         ("repeat", d.repeat.label().into(), "r: off | track | disc"),
+        (
+            "lyrics",
+            d.lyrics.into(),
+            "l: lyrics pane shown; lookups happen only while it is shown",
+        ),
+        (
+            "cover",
+            d.cover.into(),
+            "a: cover shown; false also means nothing is downloaded",
+        ),
+        (
+            "cover_renderer",
+            d.cover_renderer.label().into(),
+            "A: auto | kitty | braille | ascii",
+        ),
+        (
+            "lyrics_offset_ms",
+            i64::from(d.lyrics_offset_ms).into(),
+            "global sync offset; set by hand only",
+        ),
     ];
     let mut out = String::from(
         "# spndl settings. Created at first start; the app writes the settings\n\
@@ -287,7 +381,9 @@ fn default_file_contents() -> String {
 }
 
 /// Sets top-level `key` to `value`, keeping the existing entry's position
-/// and its decor (leading comments, trailing `# ...`). A missing key is appended.
+/// and its decor (leading comments, trailing `# ...`). A missing key is
+/// appended, so a config written by an older version gets a key the first
+/// time that key changes.
 fn set_key(doc: &mut DocumentMut, key: &str, value: impl Into<Value>) {
     let mut value = value.into();
     match doc.get_mut(key).and_then(Item::as_value_mut) {
@@ -341,6 +437,34 @@ mod tests {
         assert_eq!(c.paranoia, "off");
         assert!(!c.shuffle);
         assert_eq!(c.repeat, Repeat::Off);
+        assert!(!c.lyrics);
+        assert!(c.cover);
+        assert_eq!(c.cover_renderer, CoverRenderer::Auto);
+        assert_eq!(c.lyrics_offset_ms, 0);
+    }
+
+    #[test]
+    fn lyrics_and_cover_keys_parse() {
+        let c: Config = toml::from_str(
+            "lyrics = true\ncover = false\ncover_renderer = \"Braille\"\nlyrics_offset_ms = -250",
+        )
+        .unwrap();
+        assert!(c.lyrics);
+        assert!(!c.cover);
+        assert_eq!(c.cover_renderer, CoverRenderer::Braille);
+        assert_eq!(c.lyrics_offset_ms, -250);
+        // An unknown renderer falls back to auto instead of rejecting the file.
+        let c: Config = toml::from_str("cover_renderer = \"sixel\"\nvolume = 9").unwrap();
+        assert_eq!(c.cover_renderer, CoverRenderer::Auto);
+        assert_eq!(c.volume, 9);
+        for r in [
+            CoverRenderer::Auto,
+            CoverRenderer::Kitty,
+            CoverRenderer::Braille,
+            CoverRenderer::Ascii,
+        ] {
+            assert_eq!(CoverRenderer::from_name(r.label()), Some(r));
+        }
     }
 
     #[test]
@@ -405,6 +529,10 @@ mod tests {
         assert_eq!(c.paranoia, d.paranoia);
         assert_eq!(c.shuffle, d.shuffle);
         assert_eq!(c.repeat, d.repeat);
+        assert_eq!(c.lyrics, d.lyrics);
+        assert_eq!(c.cover, d.cover);
+        assert_eq!(c.cover_renderer, d.cover_renderer);
+        assert_eq!(c.lyrics_offset_ms, d.lyrics_offset_ms);
     }
 
     #[test]
@@ -437,12 +565,73 @@ mod tests {
                 "rip_dir",
                 "paranoia",
                 "shuffle",
-                "repeat"
+                "repeat",
+                "lyrics",
+                "cover",
+                "cover_renderer",
+                "lyrics_offset_ms"
             ]
         );
         assert!(src.contains("# t\n"));
         assert!(src.contains("# s\n"));
         assert!(src.contains("# r: off | track | disc\n"));
+        assert!(src.contains("lyrics = false "));
+        assert!(src.contains("cover = true "));
+        assert!(src.contains("cover_renderer = \"auto\" "));
+        assert!(src.contains("lyrics_offset_ms = 0 "));
+    }
+
+    #[test]
+    fn save_changes_adds_new_keys_to_an_older_config() {
+        let tmp = TempDir::new("older");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // As written by a version that knew only the first nine keys.
+        let original = "theme = \"hifi\"  # t\nvolume = 80 # + / -\nrepeat = \"off\" # r\n";
+        fs::write(&path, original).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            lyrics: true,
+            cover: false,
+            cover_renderer: CoverRenderer::Kitty,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{original}lyrics = true\ncover = false\ncover_renderer = \"kitty\"\n")
+        );
+        let c = Config::load_from(&path);
+        assert!(c.lyrics);
+        assert!(!c.cover);
+        assert_eq!(c.cover_renderer, CoverRenderer::Kitty);
+        // Changing one key later updates it in place and touches no other.
+        let later = Settings {
+            lyrics: false,
+            ..now.clone()
+        };
+        assert!(Config::save_changes(&path, &now, &later).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{original}lyrics = false\ncover = false\ncover_renderer = \"kitty\"\n")
+        );
+    }
+
+    #[test]
+    fn lyrics_offset_is_never_written() {
+        let tmp = TempDir::new("offset");
+        let path = tmp.config();
+        Config::ensure_file(&path).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            lyrics: true,
+            ..prev.clone()
+        };
+        Config::save_changes(&path, &prev, &now).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after, before.replace("lyrics = false ", "lyrics = true "));
+        assert!(after.contains("lyrics_offset_ms = 0 "));
     }
 
     #[test]
