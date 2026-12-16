@@ -12,7 +12,7 @@ use crate::cd::{
     DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, LBA_OFFSET,
     SECTORS_PER_SECOND,
 };
-use crate::lyrics::LyricsState;
+use crate::lyrics::{LyricLine, Lyrics, LyricsState};
 use crate::meta::{self, DiscMeta, TrackMeta};
 use crate::net;
 
@@ -197,11 +197,83 @@ pub fn metadata() -> DiscMeta {
     }
 }
 
+/// Demo track whose lyrics come as plain text only (no timing).
+const PLAIN_LYRICS_TRACK: usize = 4;
+/// Demo track that is instrumental.
+const INSTRUMENTAL_TRACK: usize = 8;
+/// Beats between two lyric lines (one bar).
+const BEATS_PER_LINE: u64 = 4;
+/// Beats of intro before the first line.
+const INTRO_BEATS: u64 = 8;
+/// Lines per verse; a verse is followed by one empty (instrumental) slot.
+const LINES_PER_VERSE: u64 = 4;
+/// Generate lines up to this track time; longer real tracks just end early.
+const LYRICS_SPAN_MS: u64 = 10 * 60 * 1000;
+
+/// Fictional demo lines (no real songs).
+const LYRIC_LINES: &[&str] = &[
+    "Neon rain on an empty motorway",
+    "I count the signals fading in the glass",
+    "Chrome and violet where the daylight used to be",
+    "Static hearts keep humming through the night",
+    "We were only passing through the afterglow",
+    "Rewind the sunset one more time for me",
+    "Phosphor eyes and a pocketful of stars",
+    "Every heartbeat lands exactly on the grid",
+    "Hold the tape and let the hiss go on",
+    "The arcade lights are calling us back home",
+    "Vector hills beneath a pixel moon",
+    "Slow the engine down, we have all the time",
+    "A lullaby of static in the dark",
+    "Keep your hands on the wheel, the road is long, and the city keeps singing our names",
+    "Ultraviolet drive, take me somewhere new",
+    "Echoes of a melody I almost knew",
+];
+
 /// Lyrics of demo track `track` (0-based index, the same one the synth is
-/// seeded with), so every pane state can be shown offline. Stub until L7.
+/// seeded with), so every pane state can be shown offline. Timed lines land on
+/// the track's beats (`params(track).bpm`), so the highlight steps with the
+/// kick. Track 4 gives plain text only and track 8 is instrumental; other
+/// indexes, including out-of-range ones, give timed text.
 #[allow(dead_code)] // wired in by the App integration step
-pub fn lyrics(_track: usize) -> LyricsState {
-    LyricsState::NotFound
+pub fn lyrics(track: usize) -> LyricsState {
+    if track == INSTRUMENTAL_TRACK {
+        return LyricsState::Instrumental;
+    }
+    let bpm = params(track as u64).bpm;
+    let beat_ms = 60_000.0 / bpm;
+    let seed = splitmix64(track as u64 ^ 0x6c79_7269_6373);
+    let timed = track != PLAIN_LYRICS_TRACK;
+
+    let mut lines = Vec::new();
+    let mut slot: u64 = 0;
+    let mut n: u64 = 0;
+    loop {
+        let beat = INTRO_BEATS + slot * BEATS_PER_LINE;
+        let at = (beat as f64 * beat_ms).round() as u64;
+        if at >= LYRICS_SPAN_MS {
+            break;
+        }
+        let in_verse = slot % (LINES_PER_VERSE + 1);
+        let text = if in_verse == LINES_PER_VERSE {
+            String::new() // instrumental break between verses
+        } else {
+            let pick = splitmix64(seed.wrapping_add(n)) as usize % LYRIC_LINES.len();
+            n += 1;
+            LYRIC_LINES[pick].to_string()
+        };
+        lines.push(LyricLine {
+            at_ms: timed.then_some(at as u32),
+            text,
+        });
+        slot += 1;
+    }
+    LyricsState::Ready(Lyrics {
+        lines,
+        synced: timed,
+        offset_ms: 0,
+        source: "demo".into(),
+    })
 }
 
 /// Fake data discs so the rip panel is demoable too (cycle with `D`).
@@ -354,6 +426,61 @@ pub fn sample(track: u64, frame: u64) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ready(track: usize) -> Lyrics {
+        match lyrics(track) {
+            LyricsState::Ready(l) => l,
+            other => panic!("track {track}: expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn demo_lyrics_land_on_beats() {
+        for track in [0usize, 1, 2, 3, 5, 6, 7, 9, 10, 25] {
+            let l = ready(track);
+            assert!(l.synced && l.source == "demo" && l.offset_ms == 0);
+            let beat_ms = 60_000.0 / params(track as u64).bpm;
+            let mut prev = None;
+            for line in &l.lines {
+                let at = line.at_ms.expect("timed") as f64;
+                let beats = at / beat_ms;
+                assert!(
+                    (beats - beats.round()).abs() < 0.01,
+                    "track {track}: {at} ms is {beats} beats"
+                );
+                if let Some(p) = prev {
+                    assert!(at > p, "strictly increasing");
+                }
+                prev = Some(at);
+            }
+            // Covers every demo track and has instrumental breaks.
+            assert!(l.lines.last().unwrap().at_ms.unwrap() > 372_000);
+            assert!(l.lines.iter().any(|x| x.text.is_empty()));
+            assert!(l.lines.iter().any(|x| !x.text.is_empty()));
+        }
+    }
+
+    #[test]
+    fn demo_lyrics_plain_and_instrumental_tracks() {
+        let l = ready(PLAIN_LYRICS_TRACK);
+        assert!(!l.synced);
+        assert!(l.lines.iter().all(|x| x.at_ms.is_none()));
+        assert!(l.lines.iter().any(|x| !x.text.is_empty()));
+        assert_eq!(lyrics(INSTRUMENTAL_TRACK), LyricsState::Instrumental);
+    }
+
+    #[test]
+    fn demo_lyrics_are_deterministic_and_differ_per_track() {
+        assert_eq!(lyrics(2), lyrics(2));
+        assert_ne!(lyrics(2), lyrics(3));
+    }
+
+    #[test]
+    fn demo_lyrics_first_line_follows_an_intro() {
+        let l = ready(0);
+        assert!(l.lines[0].at_ms.unwrap() > 0);
+        assert!(!l.lines[0].text.is_empty());
+    }
 
     #[test]
     fn demo_disc_is_contiguous() {
