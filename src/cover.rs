@@ -10,9 +10,6 @@
 //! [`Picture`]. Nothing here runs unless the caller asks: the app does not
 //! call [`spawn_fetch`] while `cover = false`.
 
-// Callers land in step C7 (wiring); drop this allow once they do.
-#![allow(dead_code)]
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -328,6 +325,15 @@ fn classify(e: NetError) -> Attempt {
     }
 }
 
+/// Does `meta` give the chain anything to ask for: a MusicBrainz ID, or an
+/// artist and an album for the search?
+fn is_searchable(meta: &DiscMeta) -> bool {
+    meta.release_id.is_some()
+        || meta.release_group_id.is_some()
+        || !meta.cover_releases.is_empty()
+        || (!meta.artist.trim().is_empty() && !meta.album.trim().is_empty())
+}
+
 /// Escape a value for a quoted Lucene phrase.
 fn lucene_quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -399,6 +405,12 @@ pub fn fetch(
     }
 
     let meta = &req.meta;
+    // Without IDs and without artist + album there is nothing to ask for
+    // (metadata not known yet). Answer Missing but write no marker, so the
+    // request made once the metadata arrives still goes out.
+    if !is_searchable(meta) {
+        return missing();
+    }
     let mut urls: Vec<String> = Vec::new();
     // 2. Releases of the disc, in order.
     for id in &meta.cover_releases {
@@ -724,6 +736,30 @@ mod tests {
             CoverEvent::Missing { .. }
         ));
         assert!(g.log.borrow().is_empty());
+    }
+
+    /// Before the metadata arrives there is nothing to ask for: Missing, no
+    /// request and no marker, so the later request with metadata still runs.
+    #[test]
+    fn unknown_metadata_asks_nothing_and_writes_no_marker() {
+        let root = temp_dir("nometa");
+        let now = SystemTime::now();
+        let f = Fake::default();
+        let r = req(DiscMeta::default());
+        assert!(matches!(
+            fetch(&r, &root, &f, now),
+            CoverEvent::Missing { .. }
+        ));
+        assert!(f.log.borrow().is_empty());
+        assert!(!marker_path(&root, "disc1").exists());
+        // A local picture is still found without metadata.
+        std::fs::create_dir_all(covers_dir(&root)).unwrap();
+        std::fs::write(cover_file(&root, "disc1", "png"), png(4, 4, [1, 2, 3])).unwrap();
+        assert!(matches!(
+            fetch(&r, &root, &f, now),
+            CoverEvent::Loaded { .. }
+        ));
+        assert!(f.log.borrow().is_empty());
     }
 
     #[test]

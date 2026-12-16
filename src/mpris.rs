@@ -121,8 +121,6 @@ fn playback_status(shared: &Shared) -> &'static str {
 
 /// `file://` URL for a local path: absolute only, percent-encoded per RFC 3986
 /// (unreserved characters and `/` stay literal). `None` for relative paths.
-// Callers land in step C7 (wiring); drop this allow once they do.
-#[allow(dead_code)]
 pub fn file_url(path: &std::path::Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     if !path.is_absolute() {

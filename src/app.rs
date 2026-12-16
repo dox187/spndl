@@ -14,7 +14,8 @@ use ratatui::DefaultTerminal;
 
 use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
-use crate::config::{Config, Settings};
+use crate::config::{Config, CoverRenderer, Settings};
+use crate::cover::{self, CoverEvent, CoverRequest, Picture};
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, LookupError, MetaEvent, MetaState};
 use crate::mpris::{self, MprisCmd, NowPlaying};
@@ -23,6 +24,8 @@ use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
 use crate::ui;
+use crate::ui::cover::{CoverMode, CoverState, RenderCache};
+use crate::ui::kitty::{Detection, Kitty};
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
 pub use crate::config::Repeat;
@@ -80,6 +83,26 @@ pub struct App {
     rip_dir: std::path::PathBuf,
     paranoia: Paranoia,
     pub show_help: bool,
+    /// `cover`: the cover box is shown (and covers are looked up).
+    pub cover_on: bool,
+    /// `cover_renderer` as configured; `auto` until `A` picks one.
+    pub cover_renderer: CoverRenderer,
+    /// Kitty graphics with Unicode placeholders detected (feeds `auto`).
+    kitty_auto: bool,
+    /// Cover of the current disc.
+    pub cover: CoverState,
+    cover_tx: Sender<CoverEvent>,
+    cover_rx: Receiver<CoverEvent>,
+    /// Cover requests of the current disc still running.
+    cover_pending: usize,
+    /// Cached braille/ASCII rendering of the cover box.
+    pub cover_cache: RenderCache,
+    kitty: Kitty,
+    /// The square the kitty cover was drawn into last frame (kitty mode with
+    /// a picture only); the upload is made for exactly this size.
+    pub cover_square: Option<ratatui::layout::Rect>,
+    /// Cell height / cell width, refreshed on every resize.
+    pub cell_ratio: f64,
     status: Option<(String, Instant)>,
     pub frames: u64,
     should_quit: bool,
@@ -97,6 +120,7 @@ impl App {
         let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
+        let (cover_tx, cover_rx) = channel();
 
         let mpris_now = std::sync::Arc::new(std::sync::Mutex::new(NowPlaying::default()));
         let mpris_rx = if cfg.mpris {
@@ -140,6 +164,17 @@ impl App {
             rip_dir: cfg.rip_dir_path(),
             paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
             show_help: false,
+            cover_on: cfg.cover,
+            cover_renderer: cfg.cover_renderer,
+            kitty_auto: false,
+            cover: CoverState::Idle,
+            cover_tx,
+            cover_rx,
+            cover_pending: 0,
+            cover_cache: RenderCache::default(),
+            kitty: Kitty::new(),
+            cover_square: None,
+            cell_ratio: ui::cover::cell_ratio(),
             status: None,
             frames: 0,
             should_quit: false,
@@ -163,6 +198,12 @@ impl App {
         self
     }
 
+    /// Apply the startup kitty detection (made after `ratatui::init()`).
+    pub fn with_kitty(mut self, detection: Detection) -> Self {
+        self.kitty_auto = detection.auto_kitty();
+        self
+    }
+
     pub fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_poll = Instant::now() - Duration::from_secs(2);
         let mut last_save = Instant::now();
@@ -182,10 +223,15 @@ impl App {
             self.update_mpris_now();
             self.viz.update(&self.player.shared);
             terminal.draw(|f| ui::draw(f, &mut self))?;
+            // Kitty bytes go out between two draws, never during one.
+            self.sync_kitty();
             if event::poll(Duration::from_millis(33))? {
                 loop {
                     match event::read()? {
                         Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                        // The next draw resizes the buffer; the cover box
+                        // also needs the new cell ratio.
+                        Event::Resize(..) => self.cell_ratio = ui::cover::cell_ratio(),
                         _ => {}
                     }
                     if !event::poll(Duration::ZERO)? {
@@ -200,6 +246,7 @@ impl App {
             job.cancel();
         }
         self.player.send(Cmd::Stop);
+        self.kitty_clear();
         Ok(())
     }
 
@@ -219,11 +266,11 @@ impl App {
             visualizer: self.viz.kind.name().to_string(),
             shuffle: self.shuffle,
             repeat: self.repeat,
-            // No App state for these yet; carried over from the last saved
-            // snapshot until the lyrics/cover features own them.
+            // No App state for this yet; carried over from the last saved
+            // snapshot until the lyrics feature owns it.
             lyrics: self.saved.lyrics,
-            cover: self.saved.cover,
-            cover_renderer: self.saved.cover_renderer,
+            cover: self.cover_on,
+            cover_renderer: self.cover_renderer,
         }
     }
 
@@ -374,6 +421,7 @@ impl App {
 
     fn on_new_disc(&mut self, disc: DiscInfo) {
         self.player.send(Cmd::Stop);
+        self.reset_cover();
         self.current = None;
         self.selected = disc.audio_indices().first().copied().unwrap_or(0);
         self.meta = None;
@@ -403,6 +451,9 @@ impl App {
         }
         self.disc = Some(disc);
         self.rebuild_order();
+        // A local picture shows at once; the request is repeated when the
+        // metadata arrives (on_meta_applied).
+        self.request_cover();
     }
 
     /// Start a background lookup for `disc` and enter `MetaState::Looking`.
@@ -423,7 +474,9 @@ impl App {
     /// `self.meta` (F8). The lyrics request (L4) and the cover request (C7)
     /// will be added here later; keep it as the one place that reacts to
     /// metadata arriving late.
-    fn on_meta_applied(&mut self) {}
+    fn on_meta_applied(&mut self) {
+        self.request_cover();
+    }
 
     /// Retry timer: while the disc stays in the drive, re-run a failed lookup
     /// once its back-off has elapsed. Cheap; called every loop iteration.
@@ -494,6 +547,7 @@ impl App {
         self.meta_state = MetaState::Looking;
         self.meta_attempt = 0;
         self.current = None;
+        self.reset_cover();
         // A rip panel still choosing a method has lost its disc.
         if !self.rip_running() {
             self.rip = None;
@@ -511,6 +565,15 @@ impl App {
             // An answer for another disc (or for no disc) changes nothing.
             if accepts_meta_event(self.disc.as_ref().map(|d| d.disc_id.as_str()), &ev) {
                 self.apply_meta_event(ev);
+            }
+        }
+        while let Ok(ev) = self.cover_rx.try_recv() {
+            if self.disc.as_ref().map(|d| d.disc_id.as_str()) != Some(ev.disc_id()) {
+                continue;
+            }
+            let msg = cover_transition(&mut self.cover, &mut self.cover_pending, self.cover_on, ev);
+            if let Some(msg) = msg {
+                self.set_status(msg);
             }
         }
         while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -597,7 +660,11 @@ impl App {
                     track_number: Some(self.track_number(i) as u32),
                     shuffle: self.shuffle,
                     loop_status: self.repeat.mpris_label().to_string(),
-                    art_url: None,
+                    art_url: self
+                        .cover
+                        .picture()
+                        .and_then(|p| p.path.as_deref())
+                        .and_then(mpris::file_url),
                 }
             }
             None => NowPlaying {
@@ -919,6 +986,8 @@ impl App {
                 self.viz.kind = self.viz.kind.next();
                 self.set_status(format!("visualizer: {}", self.viz.kind.name()));
             }
+            KeyCode::Char('a') => self.toggle_cover(),
+            KeyCode::Char('A') => self.next_cover_renderer(),
             KeyCode::Char('e') => self.eject(),
             KeyCode::Char('R') => self.open_rip(),
             KeyCode::Char('D') if self.demo => {
@@ -926,6 +995,109 @@ impl App {
                 self.set_status("demo: swapping disc…");
             }
             _ => {}
+        }
+    }
+
+    // -- cover -------------------------------------------------------------
+
+    /// The renderer in use (`auto` resolved by the startup detection).
+    pub fn cover_mode(&self) -> CoverMode {
+        CoverMode::resolve(self.cover_renderer, self.kitty_auto)
+    }
+
+    /// The kitty image ID to draw for `picture_id` in a `cols` × `rows` box,
+    /// once its upload is done.
+    pub fn kitty_ready_id(&self, picture_id: u64, cols: u16, rows: u16) -> Option<u32> {
+        self.kitty.ready_id(picture_id, cols, rows)
+    }
+
+    /// Look the current disc's cover up, unless it is off, already shown, or
+    /// there is no disc. The plain demo disc gets the picture drawn in code
+    /// and never touches the network; a `--disc-id` demo disc is real and is
+    /// looked up like a real one.
+    fn request_cover(&mut self) {
+        if !self.cover_on || matches!(self.cover, CoverState::Ready(_)) {
+            return;
+        }
+        let Some(disc) = self.disc.as_ref() else {
+            return;
+        };
+        if self.demo && disc.disc_id == demo::DEMO_DISC_ID {
+            self.cover = CoverState::Ready(Picture::new(demo::cover(), None));
+            return;
+        }
+        self.cover = CoverState::Loading;
+        self.cover_pending += 1;
+        cover::spawn_fetch(
+            CoverRequest {
+                disc_id: disc.disc_id.clone(),
+                meta: self.meta.clone().unwrap_or_default(),
+            },
+            self.cover_tx.clone(),
+        );
+    }
+
+    /// Forget the cover (new disc, disc gone) and delete its kitty image.
+    fn reset_cover(&mut self) {
+        self.cover = CoverState::Idle;
+        self.cover_pending = 0;
+        self.cover_cache.clear();
+        self.kitty_clear();
+    }
+
+    /// Delete every kitty image. Only called outside `terminal.draw()`.
+    fn kitty_clear(&mut self) {
+        self.cover_square = None;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = self.kitty.clear(&mut out) {
+            drop(out);
+            self.set_status(format!("⚠ kitty: {e}"));
+        }
+    }
+
+    /// The `a` key.
+    fn toggle_cover(&mut self) {
+        self.cover_on = !self.cover_on;
+        if self.cover_on {
+            self.request_cover();
+            self.set_status("cover on");
+        } else {
+            self.cover = CoverState::Idle;
+            self.kitty_clear();
+            self.set_status("cover off");
+        }
+    }
+
+    /// The `A` key: kitty → braille → ascii, saved as an explicit choice.
+    fn next_cover_renderer(&mut self) {
+        let mode = self.cover_mode().next();
+        self.cover_renderer = mode.renderer();
+        if mode != CoverMode::Kitty {
+            self.kitty_clear();
+        }
+        let note = if mode == CoverMode::Kitty && !self.kitty_auto {
+            " (not detected, forced)"
+        } else {
+            ""
+        };
+        self.set_status(format!("cover renderer: {}{note}", mode.label()));
+    }
+
+    /// Ask for the kitty upload of the square drawn last frame and write
+    /// whatever is due. Runs right after `terminal.draw()`.
+    fn sync_kitty(&mut self) {
+        let now = Instant::now();
+        if self.cover_on && self.cover_mode() == CoverMode::Kitty {
+            if let (Some(p), Some(sq)) = (self.cover.picture(), self.cover_square) {
+                self.kitty.want(p, sq.width, sq.height, now);
+            }
+        }
+        if self.kitty.has_pending(now) {
+            let mut out = std::io::stdout().lock();
+            if let Err(e) = self.kitty.write_pending(&mut out, now) {
+                drop(out);
+                self.set_status(format!("⚠ kitty: {e}"));
+            }
         }
     }
 
@@ -1090,6 +1262,43 @@ enum MetaInput<'a> {
     Loaded,
     /// The lookup failed.
     Failed(&'a LookupError),
+}
+
+/// C7: apply a cover answer for the current disc. `pending` counts the
+/// requests still running; a Missing or Failed answer only shows once none
+/// is left (a request made before the metadata arrived answers Missing, the
+/// one made after may still find a picture), and never replaces a picture.
+/// While the cover is off answers are dropped. Returns a status-line text.
+fn cover_transition(
+    state: &mut CoverState,
+    pending: &mut usize,
+    cover_on: bool,
+    ev: CoverEvent,
+) -> Option<String> {
+    *pending = pending.saturating_sub(1);
+    if !cover_on {
+        return None;
+    }
+    let keep = matches!(state, CoverState::Ready(_)) || *pending > 0;
+    match ev {
+        CoverEvent::Loaded { picture, .. } => {
+            *state = CoverState::Ready(picture);
+            None
+        }
+        CoverEvent::Missing { .. } => {
+            if !keep {
+                *state = CoverState::Missing;
+            }
+            None
+        }
+        CoverEvent::Failed { error, .. } => {
+            if keep {
+                return None;
+            }
+            *state = CoverState::Missing;
+            Some(format!("cover: {error}"))
+        }
+    }
 }
 
 /// F6: advance the lookup state of the current disc. `have_meta` says whether
@@ -1471,6 +1680,106 @@ mod tests {
         let mut none = None;
         refresh_rip_meta(&mut none, &new);
         assert!(none.is_none());
+    }
+
+    fn pic(v: u8) -> Picture {
+        Picture::new(
+            image::RgbImage::from_pixel(2, 2, image::Rgb([v, v, v])),
+            None,
+        )
+    }
+
+    fn loaded(v: u8) -> CoverEvent {
+        CoverEvent::Loaded {
+            disc_id: "d".into(),
+            picture: pic(v),
+        }
+    }
+
+    fn missing() -> CoverEvent {
+        CoverEvent::Missing {
+            disc_id: "d".into(),
+        }
+    }
+
+    fn failed() -> CoverEvent {
+        CoverEvent::Failed {
+            disc_id: "d".into(),
+            error: "timeout".into(),
+        }
+    }
+
+    #[test]
+    fn cover_answer_sets_the_state() {
+        let mut st = CoverState::Loading;
+        let mut n = 1;
+        assert_eq!(cover_transition(&mut st, &mut n, true, loaded(7)), None);
+        assert_eq!(st.picture().map(|p| p.id), Some(pic(7).id));
+        assert_eq!(n, 0);
+
+        let mut st = CoverState::Loading;
+        let mut n = 1;
+        cover_transition(&mut st, &mut n, true, missing());
+        assert!(matches!(st, CoverState::Missing));
+
+        let mut st = CoverState::Loading;
+        let mut n = 1;
+        let msg = cover_transition(&mut st, &mut n, true, failed());
+        assert!(matches!(st, CoverState::Missing));
+        assert_eq!(msg.as_deref(), Some("cover: timeout"));
+    }
+
+    /// The early request (before metadata) answers Missing while the later
+    /// one is still running: keep loading, then take the picture.
+    #[test]
+    fn early_missing_waits_for_the_later_request() {
+        let mut st = CoverState::Loading;
+        let mut n = 2;
+        cover_transition(&mut st, &mut n, true, missing());
+        assert!(matches!(st, CoverState::Loading));
+        // The last answer decides.
+        assert!(cover_transition(&mut st, &mut n, true, failed()).is_some());
+        assert!(matches!(st, CoverState::Missing));
+        let mut st = CoverState::Loading;
+        let mut n = 2;
+        cover_transition(&mut st, &mut n, true, missing());
+        cover_transition(&mut st, &mut n, true, loaded(3));
+        assert!(st.picture().is_some());
+    }
+
+    #[test]
+    fn a_picture_is_never_replaced_by_missing_or_failed() {
+        let mut st = CoverState::Ready(pic(1));
+        let mut n = 0;
+        cover_transition(&mut st, &mut n, true, missing());
+        assert_eq!(cover_transition(&mut st, &mut n, true, failed()), None);
+        assert_eq!(st.picture().map(|p| p.id), Some(pic(1).id));
+        assert_eq!(n, 0, "the counter never underflows");
+    }
+
+    #[test]
+    fn answers_are_dropped_while_the_cover_is_off() {
+        let mut st = CoverState::Idle;
+        let mut n = 1;
+        assert_eq!(cover_transition(&mut st, &mut n, false, loaded(2)), None);
+        assert!(matches!(st, CoverState::Idle));
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn saved_cover_renderer_round_trips() {
+        for mode in [CoverMode::Kitty, CoverMode::Braille, CoverMode::Ascii] {
+            assert_eq!(CoverMode::resolve(mode.renderer(), false), mode);
+            assert_eq!(CoverMode::resolve(mode.renderer(), true), mode);
+        }
+        assert_eq!(
+            CoverMode::resolve(CoverRenderer::Auto, true),
+            CoverMode::Kitty
+        );
+        assert_eq!(
+            CoverMode::resolve(CoverRenderer::Auto, false),
+            CoverMode::Braille
+        );
     }
 
     #[test]

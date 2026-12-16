@@ -6,9 +6,6 @@
 //! of phase 4 passes a rotated, masked sampler. Both then share the same
 //! converters.
 
-// Callers land in step C7 (wiring); drop this allow once they do.
-#![allow(dead_code)]
-
 pub mod ascii;
 pub mod braille;
 

@@ -29,9 +29,6 @@
 //! `ratatui-image` fallback (whole row in the first cell + `set_skip`) is not
 //! needed.
 
-// Callers land in step C7 (wiring); drop this allow once they do.
-#![allow(dead_code)]
-
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

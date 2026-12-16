@@ -197,13 +197,10 @@ pub fn metadata() -> DiscMeta {
 }
 
 /// Side of the demo cover in pixels.
-// Callers land in step C7 (wiring); drop these allows once they do.
-#[allow(dead_code)]
 pub const COVER_SIZE: u32 = 512;
 
 /// The demo disc's cover, drawn in code (gradient sky, striped sun, grid),
 /// so every renderer has a picture without network.
-#[allow(dead_code)]
 pub fn cover() -> image::RgbImage {
     let size = COVER_SIZE as f32;
     let horizon = 0.62_f32;

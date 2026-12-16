@@ -36,8 +36,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     );
     let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
+    // Set again below only if the kitty cover is drawn this frame.
+    let prev_square = app.cover_square.take();
     if app.disc.is_some() {
-        draw_main(f, app, &theme, main);
+        draw_main(f, app, &theme, main, prev_square);
     } else {
         draw_empty(f, app, &theme, main);
     }
@@ -61,7 +63,7 @@ fn block<'a>(theme: &Theme, title: String) -> Block<'a> {
         .style(Style::new().bg(theme.bg))
 }
 
-fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
+fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_square: Option<Rect>) {
     let list_w = if area.width >= 72 { 34 } else { area.width / 3 };
     let [left, right] =
         Layout::horizontal([Constraint::Min(20), Constraint::Length(list_w)]).areas(area);
@@ -70,12 +72,75 @@ fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     draw_now_playing(f, app, theme, np);
     draw_tracks(f, app, theme, right);
 
-    // Visualizer pane.
-    let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
-    let inner = vb.inner(vz);
-    f.render_widget(vb, vz);
-    let info = app.now_info();
-    app.viz.render(inner, f.buffer_mut(), theme, info);
+    // Lower-left pane: cover box and visualizer (plan 3.3).
+    let (cover_area, viz_area) = split_lower(vz, app.cover_on, app.cell_ratio);
+    if let Some(ca) = cover_area {
+        draw_cover(f, app, theme, ca, prev_square);
+    }
+    if let Some(va) = viz_area {
+        let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
+        let inner = vb.inner(va);
+        f.render_widget(vb, va);
+        let info = app.now_info();
+        app.viz.render(inner, f.buffer_mut(), theme, info);
+    }
+}
+
+/// Least width the visualizer needs to stay beside the cover box.
+const MIN_VIZ_WIDTH: u16 = 20;
+
+/// Split the lower-left pane into (cover box, visualizer). With the cover off
+/// the visualizer gets all of it. With the cover on, the box is as wide as a
+/// square of the pane's inner height (plus borders); the visualizer sits
+/// beside it if at least [`MIN_VIZ_WIDTH`] columns remain, otherwise the
+/// cover takes the whole pane.
+fn split_lower(area: Rect, cover_on: bool, cell_ratio: f64) -> (Option<Rect>, Option<Rect>) {
+    if !cover_on {
+        return (None, Some(area));
+    }
+    let ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
+        cell_ratio
+    } else {
+        2.0
+    };
+    let inner_h = area.height.saturating_sub(2);
+    let want = (inner_h as f64 * ratio).round().min(u16::MAX as f64) as u16;
+    let cover_w = want.saturating_add(2).min(area.width);
+    if area.width - cover_w >= MIN_VIZ_WIDTH {
+        let [c, v] =
+            Layout::horizontal([Constraint::Length(cover_w), Constraint::Min(0)]).areas(area);
+        (Some(c), Some(v))
+    } else {
+        (Some(area), None)
+    }
+}
+
+/// The cover box. `prev_square` is where the kitty cover went last frame:
+/// the upload is made for that size, so it is drawn once that upload is done.
+fn draw_cover(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_square: Option<Rect>) {
+    let mode = app.cover_mode();
+    let b = block(theme, format!(" ◫ COVER · {} ", mode.label()));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let picture_id = app.cover.picture().map(|p| p.id);
+    let kitty_id = match (mode, picture_id, prev_square) {
+        (cover::CoverMode::Kitty, Some(pid), Some(sq)) => {
+            app.kitty_ready_id(pid, sq.width, sq.height)
+        }
+        _ => None,
+    };
+    let square = cover::draw(
+        f.buffer_mut(),
+        inner,
+        theme,
+        &app.cover,
+        mode,
+        &mut app.cover_cache,
+        kitty_id,
+    );
+    if mode == cover::CoverMode::Kitty && picture_id.is_some() {
+        app.cover_square = Some(square);
+    }
 }
 
 fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
@@ -359,7 +424,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  ␣ play   n/p track   R rip   v viz   t theme   ? keys",
+            "  ␣ play   n/p track   R rip   v viz   a cover   t theme   ? keys",
             Style::new().fg(theme.dim),
         ),
     ]);
@@ -585,6 +650,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
             "rip disc (audio/game/movie)",
         ),
         ("m", "look metadata up again", "D", "demo: cycle disc type"),
+        ("a", "cover on / off", "A", "next cover renderer"),
     ];
     let w = 62.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
@@ -621,4 +687,46 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
             .style(Style::new().bg(theme.bg)),
         popup,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_off_leaves_the_whole_pane_to_the_visualizer() {
+        let area = Rect::new(0, 8, 60, 12);
+        assert_eq!(split_lower(area, false, 2.0), (None, Some(area)));
+    }
+
+    #[test]
+    fn cover_and_visualizer_side_by_side_when_wide_enough() {
+        // 10 inner rows at ratio 2 -> 20 columns + 2 borders.
+        let area = Rect::new(0, 8, 60, 12);
+        let (c, v) = split_lower(area, true, 2.0);
+        assert_eq!(c, Some(Rect::new(0, 8, 22, 12)));
+        assert_eq!(v, Some(Rect::new(22, 8, 38, 12)));
+        // Exactly 20 columns left still fits.
+        let area = Rect::new(0, 0, 42, 12);
+        let (_, v) = split_lower(area, true, 2.0);
+        assert_eq!(v.map(|v| v.width), Some(20));
+    }
+
+    #[test]
+    fn cover_takes_the_pane_when_the_visualizer_would_be_too_narrow() {
+        let area = Rect::new(0, 0, 41, 12);
+        assert_eq!(split_lower(area, true, 2.0), (Some(area), None));
+        // A huge ratio never overflows the pane.
+        assert_eq!(split_lower(area, true, 1e9), (Some(area), None));
+    }
+
+    #[test]
+    fn bad_cell_ratio_falls_back_to_two() {
+        let area = Rect::new(0, 0, 80, 12);
+        assert_eq!(split_lower(area, true, 0.0), split_lower(area, true, 2.0));
+        assert_eq!(
+            split_lower(area, true, f64::NAN),
+            split_lower(area, true, 2.0)
+        );
+    }
 }
