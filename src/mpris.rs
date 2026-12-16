@@ -410,6 +410,7 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::time::Instant;
 
     #[test]
@@ -462,12 +463,6 @@ mod tests {
         wait_wake(&rx, Duration::from_millis(60));
         assert!(t.elapsed() >= Duration::from_millis(50));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
 
     #[test]
     fn file_url_encodes_special_characters() {
