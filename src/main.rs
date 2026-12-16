@@ -1,9 +1,11 @@
 mod app;
+mod cache;
 mod cd;
 mod config;
 mod demo;
 mod meta;
 mod mpris;
+mod net;
 mod player;
 mod resume;
 mod rip;

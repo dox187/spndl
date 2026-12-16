@@ -10,6 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::cd::{DiscInfo, LBA_OFFSET};
+use crate::net::{self, NetError};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrackMeta {
@@ -18,7 +19,7 @@ pub struct TrackMeta {
     pub artist: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscMeta {
     pub artist: String,
     pub album: String,
@@ -26,6 +27,17 @@ pub struct DiscMeta {
     pub tracks: Vec<TrackMeta>,
     /// Where this came from: "musicbrainz", "gnudb", "demo".
     pub source: String,
+    /// MusicBrainz release the metadata was taken from. Missing in cache files
+    /// written by older versions.
+    #[serde(default)]
+    pub release_id: Option<String>,
+    /// MusicBrainz release group of that release.
+    #[serde(default)]
+    pub release_group_id: Option<String>,
+    /// Every release of the disc with a front cover on the Cover Art Archive
+    /// (`cover-art-archive.front == true`), the chosen `release_id` first.
+    #[serde(default)]
+    pub cover_releases: Vec<String>,
 }
 
 /// Why a lookup produced no metadata. The distinction drives the retry policy:
@@ -107,21 +119,7 @@ pub fn spawn_lookup(disc: DiscInfo, tx: Sender<MetaEvent>, skip_cache: bool) {
 }
 
 fn cache_path(disc_id: &str) -> Option<PathBuf> {
-    let safe: String = disc_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Some(
-        dirs::cache_dir()?
-            .join("spndl")
-            .join(format!("{safe}.json")),
-    )
+    crate::cache::disc_meta_path(disc_id)
 }
 
 /// Cache first (unless `skip_cache`), then MusicBrainz, then gnudb.
@@ -207,25 +205,16 @@ fn write_cache(path: &Path, meta: &DiscMeta) {
     }
 }
 
-/// Classify a ureq error: HTTP 404 is a definite "no match", everything else
-/// (other statuses, DNS, timeouts, TLS...) is a transport failure.
-fn classify_http(service: &str, e: ureq::Error) -> LookupError {
+/// Classify a request error: HTTP 404 is a definite "no match", everything
+/// else (other statuses, DNS, timeouts, TLS, bad bodies...) is a transport
+/// failure.
+fn classify_http(service: &str, e: NetError) -> LookupError {
     match e {
-        ureq::Error::Status(404, _) => LookupError::NotFound(format!("{service}: not found")),
-        ureq::Error::Status(code, _) => LookupError::Transport(format!("{service}: HTTP {code}")),
-        ureq::Error::Transport(t) => LookupError::Transport(format!("{service}: {t}")),
+        NetError::Status(404) => LookupError::NotFound(format!("{service}: not found")),
+        NetError::Status(code) => LookupError::Transport(format!("{service}: HTTP {code}")),
+        NetError::Transport(t) => LookupError::Transport(format!("{service}: {t}")),
+        NetError::Body(b) => LookupError::Transport(format!("{service}: bad response: {b}")),
     }
-}
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "spndl/",
-            env!("CARGO_PKG_VERSION"),
-            " (terminal CD player)"
-        ))
-        .build()
 }
 
 // ---------------------------------------------------------------------------
@@ -250,17 +239,15 @@ fn artist_credit(v: &serde_json::Value) -> Option<String> {
 }
 
 fn musicbrainz(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
-    let url = format!(
-        "https://musicbrainz.org/ws/2/discid/{}?fmt=json&inc=artist-credits+recordings",
-        disc.disc_id
-    );
-    let resp = agent()
-        .get(&url)
-        .call()
-        .map_err(|e| classify_http("musicbrainz", e))?;
-    let v: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| LookupError::Transport(format!("musicbrainz: bad response: {e}")))?;
+    let url = format!("https://musicbrainz.org/ws/2/discid/{}", disc.disc_id);
+    let v = net::get_json(
+        &url,
+        &[
+            ("fmt", "json"),
+            ("inc", "artist-credits recordings release-groups"),
+        ],
+    )
+    .map_err(|e| classify_http("musicbrainz", e))?;
     parse_musicbrainz(&v, disc)
 }
 
@@ -332,6 +319,10 @@ fn parse_musicbrainz(v: &serde_json::Value, disc: &DiscInfo) -> Result<DiscMeta,
         year,
         tracks,
         source: "musicbrainz".into(),
+        // Filled in by A2.
+        release_id: None,
+        release_group_id: None,
+        cover_releases: Vec::new(),
     })
 }
 
@@ -367,12 +358,7 @@ fn gnudb(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
 }
 
 fn http_text(url: &str) -> Result<String, LookupError> {
-    agent()
-        .get(url)
-        .call()
-        .map_err(|e| classify_http("gnudb", e))?
-        .into_string()
-        .map_err(|e| LookupError::Transport(format!("gnudb: bad response: {e}")))
+    net::get_text(url, &[]).map_err(|e| classify_http("gnudb", e))
 }
 
 /// Parse the answer to `cddb query`: the (genre, id) of the first match.
@@ -446,6 +432,7 @@ fn parse_gnudb_read(body: &str) -> Result<DiscMeta, LookupError> {
             })
             .collect(),
         source: "gnudb".into(),
+        ..Default::default()
     })
 }
 
@@ -464,6 +451,7 @@ mod tests {
                 artist: None,
             }],
             source: source.into(),
+            ..Default::default()
         }
     }
 

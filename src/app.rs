@@ -1201,6 +1201,7 @@ mod tests {
             year: None,
             tracks: Vec::new(),
             source: "musicbrainz".into(),
+            ..Default::default()
         }
     }
 

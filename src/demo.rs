@@ -57,6 +57,7 @@ pub fn metadata() -> DiscMeta {
             })
             .collect(),
         source: "demo".into(),
+        ..Default::default()
     }
 }
 
