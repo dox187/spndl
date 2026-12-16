@@ -15,7 +15,7 @@ pub mod braille;
 use image::RgbImage;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 
 use crate::config::CoverRenderer;
 use crate::cover::Picture;
@@ -96,13 +96,52 @@ impl CoverState {
 /// Cell height / cell width in pixels from `crossterm::terminal::window_size()`;
 /// 2.0 when the terminal does not report pixel sizes.
 pub fn cell_ratio() -> f64 {
-    2.0
+    crossterm::terminal::window_size()
+        .ok()
+        .and_then(|w| ratio_from_sizes(w.columns, w.rows, w.width, w.height))
+        .unwrap_or(DEFAULT_CELL_RATIO)
+}
+
+/// The usual terminal cell is about twice as tall as it is wide.
+const DEFAULT_CELL_RATIO: f64 = 2.0;
+
+/// Cell height / cell width from the window size in cells and in pixels;
+/// `None` when any of the four is zero (pixel sizes not reported).
+fn ratio_from_sizes(columns: u16, rows: u16, width_px: u16, height_px: u16) -> Option<f64> {
+    if columns == 0 || rows == 0 || width_px == 0 || height_px == 0 {
+        return None;
+    }
+    let cell_w = width_px as f64 / columns as f64;
+    let cell_h = height_px as f64 / rows as f64;
+    let ratio = cell_h / cell_w;
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
 /// The largest centred box inside `area` that is square in pixels, given
 /// `cell_ratio` = cell height / cell width.
-pub fn fit_square(area: Rect, _cell_ratio: f64) -> Rect {
-    area
+///
+/// A cell is `cell_ratio` times as tall as it is wide, so a box `h` rows high
+/// is square when it is about `h * cell_ratio` columns wide. A non-positive or
+/// non-finite ratio is treated as 2.0. The result never exceeds `area` and is
+/// empty when `area` is.
+pub fn fit_square(area: Rect, cell_ratio: f64) -> Rect {
+    let ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
+        cell_ratio
+    } else {
+        DEFAULT_CELL_RATIO
+    };
+    if area.width == 0 || area.height == 0 {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    let max_h = ((area.width as f64 / ratio).floor() as u16).clamp(1, area.height);
+    let height = max_h;
+    let width = ((height as f64 * ratio).round() as u16).clamp(1, area.width);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
 }
 
 /// Colour at a position in the box, or `None` for "empty" (the theme
@@ -125,8 +164,16 @@ pub struct ImageSampler<'a> {
 }
 
 impl Sampler for ImageSampler<'_> {
-    fn sample(&self, _x: f32, _y: f32) -> Option<Rgb> {
-        None
+    fn sample(&self, x: f32, y: f32) -> Option<Rgb> {
+        let (w, h) = self.image.dimensions();
+        if w == 0 || h == 0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let side = w.min(h);
+        let (ox, oy) = ((w - side) / 2, (h - side) / 2);
+        let pick = |t: f32| ((t.clamp(0.0, 1.0) * side as f32) as u32).min(side - 1);
+        let p = self.image.get_pixel(ox + pick(x), oy + pick(y));
+        Some(p.0)
     }
 }
 
@@ -165,11 +212,29 @@ impl Rendered {
 
 /// Copy `r` into `buf` at `area`'s top-left; glyphs get their colour as
 /// foreground and `bg` as background, empty cells are left untouched.
-pub fn blit(_buf: &mut Buffer, _area: Rect, _r: &Rendered, _bg: Color) {}
+pub fn blit(buf: &mut Buffer, area: Rect, r: &Rendered, bg: Color) {
+    let area = area.intersection(buf.area);
+    let mut utf8 = [0u8; 4];
+    for row in 0..r.height.min(area.height) {
+        for col in 0..r.width.min(area.width) {
+            let Some(g) = r.get(col, row) else { continue };
+            let cell = &mut buf[(area.x + col, area.y + row)];
+            cell.set_symbol(g.ch.encode_utf8(&mut utf8))
+                .set_fg(Color::Rgb(g.fg[0], g.fg[1], g.fg[2]))
+                .set_bg(bg);
+        }
+    }
+}
 
 /// True when the theme's background is light (inverted braille threshold).
-pub fn is_light(_theme: &Theme) -> bool {
-    false
+pub fn is_light(theme: &Theme) -> bool {
+    let rgb = match theme.bg {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::White => [255, 255, 255],
+        Color::Gray => [192, 192, 192],
+        _ => return false,
+    };
+    ascii::luminance(rgb) > 0.5
 }
 
 /// Cache key of a text rendering.
@@ -219,13 +284,481 @@ impl RenderCache {
 /// Returns the fitted square, so the caller can ask the kitty module for an
 /// upload of that size.
 pub fn draw(
-    _buf: &mut Buffer,
+    buf: &mut Buffer,
     area: Rect,
-    _theme: &Theme,
-    _state: &CoverState,
-    _mode: CoverMode,
-    _cache: &mut RenderCache,
-    _kitty_id: Option<u32>,
+    theme: &Theme,
+    state: &CoverState,
+    mode: CoverMode,
+    cache: &mut RenderCache,
+    kitty_id: Option<u32>,
 ) -> Rect {
-    area
+    let area = area.intersection(buf.area);
+    let ratio = cell_ratio();
+    match state {
+        CoverState::Ready(picture) => {
+            let square = fit_square(area, ratio);
+            draw_ready(buf, square, theme, picture, mode, cache, kitty_id);
+            square
+        }
+        other => draw_placeholder(buf, area, theme, other, ratio),
+    }
+}
+
+/// Draw a picture into the fitted `square`.
+fn draw_ready(
+    buf: &mut Buffer,
+    square: Rect,
+    theme: &Theme,
+    picture: &Picture,
+    mode: CoverMode,
+    cache: &mut RenderCache,
+    kitty_id: Option<u32>,
+) {
+    if square.width == 0 || square.height == 0 {
+        return;
+    }
+    if let (CoverMode::Kitty, Some(id)) = (mode, kitty_id) {
+        crate::ui::kitty::draw_placeholder(buf, square, id);
+        return;
+    }
+    // Kitty without a finished upload: braille stands in.
+    let mode = if mode == CoverMode::Kitty {
+        CoverMode::Braille
+    } else {
+        mode
+    };
+    let key = RenderKey {
+        width: square.width,
+        height: square.height,
+        mode,
+        theme: theme.name.clone(),
+        picture: picture.id,
+    };
+    let rendered = cache.get_or_render(key, || {
+        let sampler = ImageSampler {
+            image: &picture.image,
+        };
+        match mode {
+            CoverMode::Ascii => ascii::render(&sampler, square.width, square.height),
+            _ => braille::render(
+                &sampler,
+                square.width,
+                square.height,
+                braille::Options {
+                    dither: braille::Dither::FloydSteinberg,
+                    invert: is_light(theme),
+                },
+            ),
+        }
+    });
+    blit(buf, square, rendered, theme.bg);
+}
+
+/// The caption under the standing-still disc while there is no picture.
+fn caption(state: &CoverState) -> &'static str {
+    match state {
+        CoverState::Idle => "cover off",
+        CoverState::Loading => "loading cover\u{2026}",
+        CoverState::Missing => "no cover",
+        CoverState::Ready(_) => "",
+    }
+}
+
+/// `viz::draw_disc()` standing still plus a caption on the last row (when the
+/// area has at least four rows, so the disc keeps three).
+fn draw_placeholder(
+    buf: &mut Buffer,
+    area: Rect,
+    theme: &Theme,
+    state: &CoverState,
+    ratio: f64,
+) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+    let with_caption = area.height >= 4;
+    let disc_area = if with_caption {
+        Rect::new(area.x, area.y, area.width, area.height - 1)
+    } else {
+        area
+    };
+    let square = fit_square(disc_area, ratio);
+    crate::ui::viz::draw_disc(buf, theme, square, 0.0, false);
+    if with_caption {
+        let text: String = caption(state).chars().take(area.width as usize).collect();
+        let len = text.chars().count() as u16;
+        let x = area.x + (area.width - len) / 2;
+        let y = area.y + area.height - 1;
+        buf.set_string(x, y, text, Style::default().fg(theme.dim).bg(theme.bg));
+    }
+    square
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme(bg: Color) -> Theme {
+        let mut t = crate::theme::builtins().remove(0);
+        t.bg = bg;
+        t
+    }
+
+    fn picture(w: u32, h: u32) -> Picture {
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x * 255 / w.max(1)) as u8, (y * 255 / h.max(1)) as u8, 90])
+        });
+        Picture::new(img, None)
+    }
+
+    fn pixel_aspect(r: Rect, ratio: f64) -> f64 {
+        r.width as f64 / (r.height as f64 * ratio)
+    }
+
+    #[test]
+    fn fit_square_is_square_in_pixels_and_centred() {
+        for &(w, h, ratio) in &[
+            (40u16, 20u16, 2.0f64),
+            (80, 10, 2.0),
+            (20, 30, 2.0),
+            (50, 25, 2.3),
+            (60, 20, 1.5),
+            (100, 40, 2.0),
+        ] {
+            let area = Rect::new(3, 5, w, h);
+            let sq = fit_square(area, ratio);
+            assert!(sq.width <= area.width && sq.height <= area.height);
+            assert!(sq.x >= area.x && sq.right() <= area.right());
+            assert!(sq.y >= area.y && sq.bottom() <= area.bottom());
+            // Within one cell of perfectly square.
+            let err = (sq.width as f64 - sq.height as f64 * ratio).abs();
+            assert!(err <= 1.0, "{w}x{h} @ {ratio}: {sq:?} off by {err}");
+            // Centred, up to rounding.
+            let dx = (sq.x - area.x) as i32 - (area.right() - sq.right()) as i32;
+            let dy = (sq.y - area.y) as i32 - (area.bottom() - sq.bottom()) as i32;
+            assert!(dx.abs() <= 1 && dy.abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn fit_square_limited_by_the_right_axis() {
+        // Wide area: height limits.
+        let sq = fit_square(Rect::new(0, 0, 80, 10), 2.0);
+        assert_eq!((sq.width, sq.height), (20, 10));
+        assert_eq!(sq.x, 30);
+        // Tall area: width limits.
+        let sq = fit_square(Rect::new(0, 0, 20, 30), 2.0);
+        assert_eq!((sq.width, sq.height), (20, 10));
+        assert_eq!(sq.y, 10);
+        // Exact fit.
+        let a = Rect::new(2, 2, 40, 20);
+        assert_eq!(fit_square(a, 2.0), a);
+        assert!((pixel_aspect(sq, 2.0) - 1.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn fit_square_ratio_changes_the_box() {
+        let area = Rect::new(0, 0, 60, 20);
+        assert_eq!(fit_square(area, 2.0).width, 40);
+        assert_eq!(fit_square(area, 1.0).width, 20);
+        assert_eq!(fit_square(area, 3.0).width, 60);
+    }
+
+    #[test]
+    fn fit_square_degenerate_inputs() {
+        let empty = fit_square(Rect::new(4, 4, 0, 10), 2.0);
+        assert_eq!((empty.width, empty.height), (0, 0));
+        let empty = fit_square(Rect::new(4, 4, 10, 0), 2.0);
+        assert_eq!((empty.width, empty.height), (0, 0));
+        // Bad ratios fall back to 2.0.
+        let a = Rect::new(0, 0, 40, 20);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(fit_square(a, bad), fit_square(a, 2.0));
+        }
+        // Tiny areas stay inside.
+        let tiny = Rect::new(0, 0, 1, 1);
+        assert_eq!(fit_square(tiny, 2.0), tiny);
+        let narrow = fit_square(Rect::new(0, 0, 1, 9), 2.0);
+        assert_eq!((narrow.width, narrow.height), (1, 1));
+    }
+
+    #[test]
+    fn cell_ratio_from_pixel_sizes() {
+        // 100x50 cells, 1000x1000 px: cells are 10 wide, 20 tall.
+        assert_eq!(ratio_from_sizes(100, 50, 1000, 1000), Some(2.0));
+        assert_eq!(ratio_from_sizes(100, 50, 0, 0), None);
+        assert_eq!(ratio_from_sizes(100, 50, 1000, 0), None);
+        assert_eq!(ratio_from_sizes(0, 0, 1000, 1000), None);
+        assert!(cell_ratio() > 0.0);
+    }
+
+    #[test]
+    fn image_sampler_uses_the_centre_square() {
+        // 4x2 image: columns 1 and 2 form the centre square.
+        let mut img = RgbImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                img.put_pixel(x, y, image::Rgb([x as u8 * 10, y as u8 * 10, 0]));
+            }
+        }
+        let s = ImageSampler { image: &img };
+        assert_eq!(s.sample(0.0, 0.0), Some([10, 0, 0]));
+        assert_eq!(s.sample(0.99, 0.0), Some([20, 0, 0]));
+        assert_eq!(s.sample(0.0, 0.99), Some([10, 10, 0]));
+        assert_eq!(s.sample(0.99, 0.99), Some([20, 10, 0]));
+        // Out of range clamps instead of panicking.
+        assert_eq!(s.sample(5.0, -5.0), Some([20, 0, 0]));
+        assert_eq!(s.sample(f32::NAN, 0.0), None);
+        let empty = RgbImage::new(0, 0);
+        assert_eq!(ImageSampler { image: &empty }.sample(0.5, 0.5), None);
+    }
+
+    #[test]
+    fn closures_are_samplers() {
+        let s = |x: f32, _y: f32| (x < 0.5).then_some([1, 2, 3]);
+        assert_eq!(Sampler::sample(&s, 0.1, 0.0), Some([1, 2, 3]));
+        assert_eq!(Sampler::sample(&s, 0.9, 0.0), None);
+    }
+
+    #[test]
+    fn blit_writes_glyphs_and_skips_empty_cells() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
+        buf[(2, 1)].set_symbol("x");
+        let mut r = Rendered::empty(2, 2);
+        r.cells[0] = Some(Glyph {
+            ch: '@',
+            fg: [1, 2, 3],
+        });
+        r.cells[3] = Some(Glyph {
+            ch: '\u{28FF}',
+            fg: [9, 8, 7],
+        });
+        blit(&mut buf, Rect::new(2, 1, 2, 2), &r, Color::Rgb(5, 5, 5));
+        assert_eq!(buf[(2, 1)].symbol(), "@");
+        assert_eq!(buf[(2, 1)].fg, Color::Rgb(1, 2, 3));
+        assert_eq!(buf[(2, 1)].bg, Color::Rgb(5, 5, 5));
+        assert_eq!(buf[(3, 2)].symbol(), "\u{28FF}");
+        // Empty cells untouched.
+        assert_eq!(buf[(3, 1)].symbol(), " ");
+        assert_eq!(buf[(3, 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn blit_clips_to_the_buffer() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
+        let mut r = Rendered::empty(5, 5);
+        for c in r.cells.iter_mut() {
+            *c = Some(Glyph {
+                ch: '#',
+                fg: [0, 0, 0],
+            });
+        }
+        blit(&mut buf, Rect::new(1, 1, 5, 5), &r, Color::Black);
+        assert_eq!(buf[(2, 1)].symbol(), "#");
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn light_and_dark_backgrounds() {
+        assert!(is_light(&theme(Color::Rgb(250, 250, 245))));
+        assert!(!is_light(&theme(Color::Rgb(10, 10, 20))));
+        assert!(!is_light(&theme(Color::Reset)));
+    }
+
+    #[test]
+    fn render_cache_reuses_until_the_key_changes() {
+        let key = |w, theme: &str, picture| RenderKey {
+            width: w,
+            height: 4,
+            mode: CoverMode::Braille,
+            theme: theme.to_string(),
+            picture,
+        };
+        let mut cache = RenderCache::default();
+        let calls = std::cell::Cell::new(0);
+        let go = |cache: &mut RenderCache, k: RenderKey| {
+            cache.get_or_render(k, || {
+                calls.set(calls.get() + 1);
+                Rendered::empty(1, 1)
+            });
+        };
+        go(&mut cache, key(8, "a", 1));
+        go(&mut cache, key(8, "a", 1));
+        go(&mut cache, key(9, "a", 1));
+        go(&mut cache, key(9, "b", 1));
+        go(&mut cache, key(9, "b", 2));
+        go(&mut cache, key(9, "b", 2));
+        assert_eq!(calls.get(), 4);
+        cache.clear();
+        go(&mut cache, key(9, "b", 2));
+        assert_eq!(calls.get(), 5);
+    }
+
+    fn text_of(buf: &Buffer, row: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, row)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn not_ready_draws_the_still_disc_with_a_caption() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        for (state, want) in [
+            (CoverState::Idle, "cover off"),
+            (CoverState::Loading, "loading cover\u{2026}"),
+            (CoverState::Missing, "no cover"),
+        ] {
+            let area = Rect::new(0, 0, 40, 14);
+            let mut buf = Buffer::empty(area);
+            let mut cache = RenderCache::default();
+            let sq = draw(
+                &mut buf,
+                area,
+                &th,
+                &state,
+                CoverMode::Braille,
+                &mut cache,
+                None,
+            );
+            assert!(sq.width > 0 && sq.height > 0);
+            assert!(sq.bottom() <= area.bottom() - 1, "caption row stays free");
+            assert!(text_of(&buf, 13).contains(want), "{state:?}");
+            // The disc put something on the screen.
+            let drawn = (0..13).any(|y| text_of(&buf, y).trim() != "");
+            assert!(drawn, "{state:?} drew no disc");
+        }
+    }
+
+    #[test]
+    fn not_ready_is_deterministic() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        let area = Rect::new(0, 0, 30, 12);
+        let mut a = Buffer::empty(area);
+        let mut b = Buffer::empty(area);
+        let mut cache = RenderCache::default();
+        draw(
+            &mut a,
+            area,
+            &th,
+            &CoverState::Missing,
+            CoverMode::Ascii,
+            &mut cache,
+            None,
+        );
+        draw(
+            &mut b,
+            area,
+            &th,
+            &CoverState::Missing,
+            CoverMode::Ascii,
+            &mut cache,
+            None,
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ready_text_modes_fill_the_square() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        let state = CoverState::Ready(picture(64, 48));
+        let area = Rect::new(1, 1, 50, 14);
+        for mode in [CoverMode::Braille, CoverMode::Ascii, CoverMode::Kitty] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 52, 16));
+            let mut cache = RenderCache::default();
+            let sq = draw(&mut buf, area, &th, &state, mode, &mut cache, None);
+            assert_eq!(sq, fit_square(area, cell_ratio()));
+            // Something was drawn inside the square and nothing outside it.
+            let mut inside = 0;
+            for y in 0..16 {
+                for x in 0..52 {
+                    let drawn = buf[(x, y)].symbol() != " ";
+                    let in_sq = x >= sq.x && x < sq.right() && y >= sq.y && y < sq.bottom();
+                    assert!(
+                        !drawn || in_sq,
+                        "{mode:?}: cell ({x},{y}) outside the square"
+                    );
+                    inside += drawn as u32;
+                }
+            }
+            assert!(inside > 0, "{mode:?} drew nothing");
+        }
+    }
+
+    #[test]
+    fn ready_renders_are_cached_per_mode() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        let state = CoverState::Ready(picture(32, 32));
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        let mut cache = RenderCache::default();
+        draw(
+            &mut buf,
+            area,
+            &th,
+            &state,
+            CoverMode::Ascii,
+            &mut cache,
+            None,
+        );
+        let first = cache.entry.clone().expect("cached");
+        assert_eq!(first.0.mode, CoverMode::Ascii);
+        draw(
+            &mut buf,
+            area,
+            &th,
+            &state,
+            CoverMode::Kitty,
+            &mut cache,
+            None,
+        );
+        // Kitty without an upload is the braille stand-in.
+        assert_eq!(cache.entry.as_ref().unwrap().0.mode, CoverMode::Braille);
+    }
+
+    #[test]
+    fn kitty_with_an_id_writes_placeholders_not_text() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        let state = CoverState::Ready(picture(32, 32));
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        let mut cache = RenderCache::default();
+        let sq = draw(
+            &mut buf,
+            area,
+            &th,
+            &state,
+            CoverMode::Kitty,
+            &mut cache,
+            Some(7),
+        );
+        let cell = &buf[(sq.x, sq.y)];
+        assert!(cell.symbol().starts_with(crate::ui::kitty::PLACEHOLDER));
+        assert_eq!(cell.fg, crate::ui::kitty::id_color(7));
+        assert!(cache.entry.is_none(), "no text rendering was made");
+    }
+
+    #[test]
+    fn small_and_empty_areas_do_not_panic() {
+        let th = theme(Color::Rgb(10, 10, 20));
+        let mut cache = RenderCache::default();
+        for state in [
+            CoverState::Idle,
+            CoverState::Loading,
+            CoverState::Ready(picture(8, 8)),
+        ] {
+            for (w, h) in [(0, 0), (1, 1), (3, 2), (5, 3), (7, 4), (2, 30)] {
+                let area = Rect::new(0, 0, w, h);
+                let mut buf = Buffer::empty(area);
+                draw(
+                    &mut buf,
+                    area,
+                    &th,
+                    &state,
+                    CoverMode::Braille,
+                    &mut cache,
+                    None,
+                );
+            }
+        }
+    }
 }
