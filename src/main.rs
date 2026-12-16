@@ -56,11 +56,24 @@ fn main() -> Result<()> {
         }
     }
 
+    // Create a commented default config on first run, then read it. A failure
+    // here is shown in the status line and never stops the player.
+    let config_path = config::Config::path();
+    let mut startup_note = None;
+    if let Some(p) = &config_path {
+        if let Err(e) = config::Config::ensure_file(p) {
+            eprintln!("spndl: could not create {}: {e:#}", p.display());
+            startup_note = Some(format!("⚠ config not created: {e:#}"));
+        }
+    }
     let cfg = config::Config::load();
+    // -d is a one-off choice: it is passed on separately and never saved.
     let device = device.unwrap_or_else(|| cfg.device.clone());
 
     let terminal = ratatui::init();
-    let result = app::App::new(cfg, device, demo).run(terminal);
+    let result = app::App::new(cfg, device, demo, config_path)
+        .with_status(startup_note)
+        .run(terminal);
     ratatui::restore();
     result
 }

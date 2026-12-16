@@ -1,6 +1,7 @@
 //! Application state and event loop: keybindings, drive polling, track
 //! sequencing (shuffle/repeat), and glue between the backend, player and UI.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use ratatui::DefaultTerminal;
 
 use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::demo::{self, DemoBackend};
 use crate::meta::{self, DiscMeta, MetaEvent};
 use crate::mpris::{self, MprisCmd, NowPlaying};
@@ -57,6 +58,10 @@ pub struct App {
     /// Play order over audio track indices (shuffled when shuffle is on).
     order: Vec<usize>,
     pub repeat: Repeat,
+    /// Where interface-changed settings are written back (None: no config dir).
+    config_path: Option<PathBuf>,
+    /// Settings as last written to (or read from) the config file.
+    saved: Settings,
     /// Digits typed for a direct track jump.
     pub jump: String,
     /// Target of a just-issued seek, so rapid seeks accumulate instead of all
@@ -77,7 +82,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config, device: String, demo: bool) -> Self {
+    pub fn new(cfg: Config, device: String, demo: bool, config_path: Option<PathBuf>) -> Self {
         let backend: Box<dyn DiscBackend> = if demo {
             Box::new(DemoBackend::new())
         } else {
@@ -114,9 +119,11 @@ impl App {
             selected: 0,
             list_state: ListState::default(),
             current: None,
-            shuffle: false,
+            shuffle: cfg.shuffle,
             order: Vec::new(),
-            repeat: Repeat::Off,
+            repeat: cfg.repeat,
+            config_path,
+            saved: Settings::default(),
             jump: String::new(),
             last_seek: None,
             resume: ResumeStore::load(),
@@ -136,12 +143,29 @@ impl App {
         if !demo && app.paranoia.uses_cdparanoia() && !cdparanoia_available() {
             app.set_status("⚠ cdparanoia not found — install it or set paranoia = \"off\"");
         }
+        // Baseline for the settings writer: the resolved state, so nothing is
+        // written until the user actually changes something.
+        app.saved = app.current_settings();
         app
+    }
+
+    /// Show a message in the status line right after construction.
+    pub fn with_status(mut self, msg: Option<String>) -> Self {
+        if let Some(m) = msg {
+            self.set_status(m);
+        }
+        self
     }
 
     pub fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_poll = Instant::now() - Duration::from_secs(2);
+        let mut last_save = Instant::now();
         while !self.should_quit {
+            // Own timer: also runs while a rip keeps the drive busy.
+            if last_save.elapsed() >= Duration::from_secs(1) {
+                self.save_settings();
+                last_save = Instant::now();
+            }
             // Don't poke the drive with ioctls while a rip has it busy.
             if !self.rip_running() && last_poll.elapsed() >= Duration::from_secs(1) {
                 self.poll_drive();
@@ -164,6 +188,7 @@ impl App {
             }
         }
         self.save_resume(true);
+        self.save_settings();
         if let Some(job) = self.rip.as_ref().and_then(|r| r.job.as_ref()) {
             job.cancel();
         }
@@ -176,6 +201,30 @@ impl App {
             .as_ref()
             .and_then(|r| r.job.as_ref())
             .is_some_and(|j| !j.finished())
+    }
+
+    /// The settings the interface can change, as they stand now. The `-d`
+    /// device is deliberately not part of this, so it is never saved.
+    fn current_settings(&self) -> Settings {
+        Settings {
+            theme: self.theme().name.clone(),
+            volume: self.volume(),
+            visualizer: self.viz.kind.name().to_string(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        }
+    }
+
+    /// Write changed settings back to the config file (once a second and on
+    /// quit). A write error goes to the status line.
+    fn save_settings(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let now = self.current_settings();
+        if let Some(err) = sync_settings(&path, &mut self.saved, now) {
+            self.set_status(err);
+        }
     }
 
     fn save_resume(&mut self, force: bool) {
@@ -914,4 +963,74 @@ fn cdparanoia_available() -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok()
+}
+
+/// Write `now` to the config at `path` if it differs from `saved`, then make
+/// `now` the new baseline. On error the baseline still moves, so a broken file
+/// does not cause a retry (and a fresh status message) every second; the next
+/// real change tries again. Returns the status message on error.
+fn sync_settings(path: &Path, saved: &mut Settings, now: Settings) -> Option<String> {
+    if now == *saved {
+        return None;
+    }
+    let res = Config::save_changes(path, saved, &now);
+    *saved = now;
+    res.err().map(|e| format!("⚠ config not saved: {e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("spndl-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn sync_writes_changes_and_moves_baseline() {
+        let dir = temp_dir("sync");
+        let path = dir.join("config.toml");
+        Config::ensure_file(&path).unwrap();
+        let mut saved = Settings::default();
+        let mut now = saved.clone();
+        now.volume = 42;
+        now.shuffle = true;
+        assert_eq!(sync_settings(&path, &mut saved, now.clone()), None);
+        assert_eq!(saved, now);
+        let cfg = Config::load_from(&path);
+        assert_eq!(cfg.volume, 42);
+        assert!(cfg.shuffle);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_is_quiet_when_unchanged() {
+        let dir = temp_dir("quiet");
+        let path = dir.join("config.toml");
+        let mut saved = Settings::default();
+        assert_eq!(sync_settings(&path, &mut saved, Settings::default()), None);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_reports_errors_and_does_not_retry() {
+        let dir = temp_dir("err");
+        let path = dir.join("config.toml");
+        let broken = "volume = [unterminated\n";
+        std::fs::write(&path, broken).unwrap();
+        let mut saved = Settings::default();
+        let mut now = saved.clone();
+        now.volume = 10;
+        let msg = sync_settings(&path, &mut saved, now.clone()).expect("error expected");
+        assert!(msg.starts_with("⚠ config not saved:"), "{msg}");
+        assert_eq!(saved, now);
+        // Baseline moved: the same state is not retried.
+        assert_eq!(sync_settings(&path, &mut saved, now), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
