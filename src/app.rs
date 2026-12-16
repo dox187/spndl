@@ -16,6 +16,8 @@ use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
 use crate::config::{Config, Settings};
 use crate::demo::{self, DemoBackend};
+use crate::lyrics::worker::{self as lyrics_worker, LyricsWorker};
+use crate::lyrics::{LyricsAnswer, LyricsKey, LyricsQuery, LyricsRequest, LyricsState};
 use crate::meta::{self, DiscMeta, LookupError, MetaEvent, MetaState};
 use crate::mpris::{self, MprisCmd, NowPlaying};
 use crate::player::{
@@ -25,6 +27,7 @@ use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
 use crate::ui;
+use crate::ui::lyrics::LyricsView;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
 pub use crate::config::Repeat;
@@ -87,6 +90,21 @@ pub struct App {
     rip_dir: std::path::PathBuf,
     paranoia: Paranoia,
     pub show_help: bool,
+    /// The lyrics pane is shown in the right column (`l`; config `lyrics`).
+    /// Lookups happen only while it is on.
+    pub lyrics_on: bool,
+    /// Lyrics come from `demo::lyrics` (offline): the plain demo disc. With
+    /// `--disc-id` the metadata is real, so lyrics are looked up for real.
+    lyrics_demo: bool,
+    /// Pane state: the key and lyrics state of the shown track, scroll, wrap.
+    pub lyrics_view: LyricsView,
+    lyrics_worker: LyricsWorker,
+    lyrics_rx: Receiver<LyricsAnswer>,
+    /// What the pane was last synced to; a new request goes out only when
+    /// this changes (seeks re-run `play_index_at()` on the same track).
+    lyrics_sent: Option<LyricsAsk>,
+    /// Time of the previous lyrics draw, for the smooth scroll.
+    pub lyrics_last_draw: Option<Instant>,
     status: Option<(String, Instant)>,
     pub frames: u64,
     should_quit: bool,
@@ -104,6 +122,10 @@ impl App {
         let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
+        let (lyrics_tx, lyrics_rx) = channel();
+        let lyrics_worker = lyrics_worker::spawn(lyrics_tx);
+        let mut lyrics_view = LyricsView::default();
+        lyrics_view.global_offset_ms = cfg.lyrics_offset_ms;
 
         let mpris_now = std::sync::Arc::new(std::sync::Mutex::new(NowPlaying::default()));
         let (mpris_rx, mpris_wake) = if cfg.mpris {
@@ -149,6 +171,13 @@ impl App {
             rip_dir: cfg.rip_dir_path(),
             paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
             show_help: false,
+            lyrics_on: cfg.lyrics,
+            lyrics_demo: demo && !demo::has_real_disc(),
+            lyrics_view,
+            lyrics_worker,
+            lyrics_rx,
+            lyrics_sent: None,
+            lyrics_last_draw: None,
             status: None,
             frames: 0,
             should_quit: false,
@@ -193,6 +222,7 @@ impl App {
             self.tick_meta();
             self.follow_player(false);
             self.drain_events();
+            self.sync_lyrics();
             self.update_mpris_now();
             self.viz.update(&self.player.shared);
             terminal.draw(|f| ui::draw(f, &mut self))?;
@@ -234,9 +264,9 @@ impl App {
             visualizer: self.viz.kind.name().to_string(),
             shuffle: self.shuffle,
             repeat: self.repeat,
+            lyrics: self.lyrics_on,
             // No App state for these yet; carried over from the last saved
-            // snapshot until the lyrics/cover features own them.
-            lyrics: self.saved.lyrics,
+            // snapshot until the cover feature owns them.
             cover: self.saved.cover,
             cover_renderer: self.saved.cover_renderer,
         }
@@ -437,10 +467,127 @@ impl App {
     }
 
     /// Extension point called right after fresh metadata has been applied to
-    /// `self.meta` (F8). The lyrics request (L4) and the cover request (C7)
-    /// will be added here later; keep it as the one place that reacts to
-    /// metadata arriving late.
-    fn on_meta_applied(&mut self) {}
+    /// `self.meta` (F8): the lyrics request (L4) goes out here, and the cover
+    /// request (C7) will be added later; keep it as the one place that reacts
+    /// to metadata arriving late.
+    fn on_meta_applied(&mut self) {
+        self.sync_lyrics();
+    }
+
+    // -- lyrics --------------------------------------------------------------
+
+    /// What the pane should be showing right now (see [`lyrics_ask_for`]).
+    fn lyrics_ask(&self) -> Option<LyricsAsk> {
+        lyrics_ask_for(
+            self.disc.as_ref(),
+            self.current,
+            self.meta.as_ref(),
+            self.meta_state,
+            self.demo,
+        )
+    }
+
+    /// L4: bring the pane in line with the playing track. Called every loop
+    /// iteration and when metadata arrives; it sends a request only while the
+    /// pane is shown and only when the track, its query or the metadata state
+    /// changed, so seeks and a pane that stays open cost nothing.
+    fn sync_lyrics(&mut self) {
+        if !self.lyrics_on {
+            return;
+        }
+        let ask = self.lyrics_ask();
+        if ask == self.lyrics_sent {
+            return;
+        }
+        match &ask {
+            None => self.lyrics_view.reset(None, LyricsState::Idle),
+            Some(a) => match lyrics_action(a, self.lyrics_demo) {
+                LyricsAction::Wait => self
+                    .lyrics_view
+                    .reset(Some(a.key.clone()), LyricsState::Loading),
+                LyricsAction::Show(state) => self.lyrics_view.reset(Some(a.key.clone()), state),
+                LyricsAction::Request(req) => {
+                    self.lyrics_view
+                        .reset(Some(a.key.clone()), LyricsState::Loading);
+                    self.lyrics_worker.request(req);
+                }
+            },
+        }
+        self.lyrics_sent = ask;
+    }
+
+    /// Apply an answer from the lyrics thread if it is for the shown track.
+    fn apply_lyrics_answer(&mut self, ans: LyricsAnswer) {
+        if accepts_lyrics_answer(self.lyrics_view.key.as_ref(), &ans) {
+            self.lyrics_view.reset(Some(ans.key), ans.state);
+        }
+    }
+
+    /// The `l` key: track list <-> lyrics in the right column.
+    fn toggle_lyrics(&mut self) {
+        self.lyrics_on = !self.lyrics_on;
+        if self.lyrics_on {
+            // Showing the pane again retries a failed lookup.
+            if matches!(self.lyrics_view.state, LyricsState::Error(_)) {
+                self.lyrics_sent = None;
+            }
+            self.lyrics_last_draw = None;
+            self.sync_lyrics();
+            self.set_status("lyrics on");
+        } else {
+            self.set_status("lyrics off");
+        }
+    }
+
+    /// The `[` / `]` keys: shift the shown track's sync by `delta_ms` and save
+    /// it in the track's cache entry (not in demo mode, which never caches).
+    fn shift_lyrics_offset(&mut self, delta_ms: i32) {
+        let LyricsState::Ready(l) = &mut self.lyrics_view.state else {
+            self.set_status("no lyrics to shift");
+            return;
+        };
+        if !l.synced {
+            self.set_status("plain lyrics have no timing");
+            return;
+        }
+        l.offset_ms = shifted_offset(l.offset_ms, delta_ms);
+        let offset = l.offset_ms;
+        if !self.lyrics_demo {
+            if let Some(a) = &self.lyrics_sent {
+                lyrics_worker::set_track_offset(&a.key.disc_id, a.track_no, offset);
+            }
+        }
+        self.set_status(format!(
+            "lyrics offset {:+.2} s (+ = earlier)",
+            offset as f64 / 1000.0
+        ));
+    }
+
+    /// Scroll keys while the lyrics pane is shown.
+    fn on_lyrics_scroll_key(&mut self, code: KeyCode) -> bool {
+        let page = i32::from(self.lyrics_view.page_rows().saturating_sub(1).max(1));
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.lyrics_view.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.lyrics_view.scroll_by(1),
+            KeyCode::PageUp => self.lyrics_view.scroll_by(-page),
+            KeyCode::PageDown => self.lyrics_view.scroll_by(page),
+            KeyCode::Home => self.lyrics_view.scroll_home(),
+            KeyCode::End => self.lyrics_view.scroll_end(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Playback position for the lyrics pane in ms, without offsets; 0 unless
+    /// the shown lyrics belong to the playing track.
+    pub fn lyrics_pos_ms(&self) -> i64 {
+        match (&self.lyrics_view.key, self.current) {
+            (Some(k), Some(cur)) if k.track == cur => {
+                (self.player.shared.pos_secs() * 1000.0) as i64
+            }
+            _ => 0,
+        }
+    }
 
     /// Retry timer: while the disc stays in the drive, re-run a failed lookup
     /// once its back-off has elapsed. Cheap; called every loop iteration.
@@ -500,6 +647,8 @@ impl App {
                 if let Some(text) = status {
                     self.set_status(text);
                 }
+                // A final "not found" turns a waiting lyrics pane into NoMeta.
+                self.sync_lyrics();
             }
         }
     }
@@ -534,6 +683,9 @@ impl App {
             if accepts_meta_event(self.disc.as_ref().map(|d| d.disc_id.as_str()), &ev) {
                 self.apply_meta_event(ev);
             }
+        }
+        while let Ok(ans) = self.lyrics_rx.try_recv() {
+            self.apply_lyrics_answer(ans);
         }
         while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.on_mpris(cmd);
@@ -916,6 +1068,10 @@ impl App {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('m') => self.manual_lookup(),
+            KeyCode::Char('l') => self.toggle_lyrics(),
+            KeyCode::Char('[') => self.shift_lyrics_offset(-LYRICS_OFFSET_STEP_MS),
+            KeyCode::Char(']') => self.shift_lyrics_offset(LYRICS_OFFSET_STEP_MS),
+            code if self.lyrics_on && self.disc.is_some() && self.on_lyrics_scroll_key(code) => {}
             KeyCode::Esc => {
                 self.jump.clear();
                 self.status = None;
@@ -1119,6 +1275,128 @@ impl App {
             }
         }
     }
+}
+
+/// The lookup query for track `i` of `disc`, from `meta`. `None` when there
+/// is no metadata or the track is not in it: we never search for "Track 03".
+/// The artist is the track artist, falling back to the album artist (this
+/// matters on compilations).
+fn lyrics_query_for(disc: &DiscInfo, meta: Option<&DiscMeta>, i: usize) -> Option<LyricsQuery> {
+    let m = meta?;
+    let t = disc.tracks.get(i).filter(|t| !t.is_data)?;
+    let mi = disc.audio_indices().iter().position(|&x| x == i)?;
+    let mt = m.tracks.get(mi)?;
+    let artist = mt
+        .artist
+        .clone()
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| m.artist.clone());
+    if artist.trim().is_empty() || mt.title.trim().is_empty() {
+        return None;
+    }
+    Some(LyricsQuery {
+        artist,
+        title: mt.title.clone(),
+        album: m.album.clone(),
+        duration_secs: u32::try_from(t.duration_secs()).unwrap_or(u32::MAX),
+    })
+}
+
+/// What the lyrics pane should be showing: the playing track, its query and
+/// whether the disc's metadata is still being looked up. `None` when nothing
+/// plays. Equal results mean "nothing changed", so a seek (which re-runs
+/// `play_index_at()` on the same track) sends no new request.
+fn lyrics_ask_for(
+    disc: Option<&DiscInfo>,
+    current: Option<usize>,
+    meta: Option<&DiscMeta>,
+    meta_state: MetaState,
+    demo: bool,
+) -> Option<LyricsAsk> {
+    let (d, i) = disc.zip(current)?;
+    let meta_pending = !demo
+        && meta.is_none()
+        && matches!(meta_state, MetaState::Looking | MetaState::Retrying { .. });
+    Some(LyricsAsk {
+        key: LyricsKey {
+            disc_id: d.disc_id.clone(),
+            track: i,
+        },
+        track_no: u32::from(d.tracks.get(i).map(|t| t.number).unwrap_or(0)),
+        query: lyrics_query_for(d, meta, i),
+        meta_pending,
+    })
+}
+
+/// Step of the `[` / `]` lyrics sync keys.
+const LYRICS_OFFSET_STEP_MS: i32 = 250;
+/// Largest track offset the keys reach either way.
+const LYRICS_OFFSET_MAX_MS: i32 = 60_000;
+
+/// What the lyrics pane is synced to: the playing track, its lookup query and
+/// whether the disc's metadata is still being looked up. A change of any part
+/// means a new request (or a new local state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LyricsAsk {
+    key: LyricsKey,
+    track_no: u32,
+    query: Option<LyricsQuery>,
+    meta_pending: bool,
+}
+
+#[derive(Debug)]
+enum LyricsAction {
+    /// Metadata is still on its way: show "searching", ask nothing yet.
+    Wait,
+    /// Known without asking the thread.
+    Show(LyricsState),
+    /// Ask the lyrics thread.
+    Request(LyricsRequest),
+}
+
+/// L4: what to do for a changed `ask`. Demo discs always go to the thread
+/// (which answers from `demo::lyrics`, never the network); a disc without
+/// usable metadata gets NoMeta once its lookup has finished.
+fn lyrics_action(ask: &LyricsAsk, demo: bool) -> LyricsAction {
+    let req = || LyricsRequest {
+        key: ask.key.clone(),
+        track_no: ask.track_no,
+        query: ask.query.clone(),
+        demo,
+    };
+    if demo || ask.query.is_some() {
+        LyricsAction::Request(req())
+    } else if ask.meta_pending {
+        LyricsAction::Wait
+    } else {
+        LyricsAction::Show(LyricsState::NoMeta)
+    }
+}
+
+/// L4: an answer is applied only while its track is still the shown one; an
+/// answer for a track the user has already left is dropped. (Two answers for
+/// the same track arrive in request order, so the newest one wins.)
+fn accepts_lyrics_answer(shown: Option<&LyricsKey>, ans: &LyricsAnswer) -> bool {
+    shown == Some(&ans.key)
+}
+
+/// New track offset after a `[` / `]` press, kept within +-60 s.
+fn shifted_offset(offset_ms: i32, delta_ms: i32) -> i32 {
+    offset_ms
+        .saturating_add(delta_ms)
+        .clamp(-LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MAX_MS)
+}
+
+/// L6: width of the right column. The track list keeps its 34 columns (a
+/// third on narrow terminals); the lyrics get about 40 % of the width, 34 to
+/// 64 columns, always leaving the left column at least 20.
+pub fn right_column_width(total: u16, lyrics: bool) -> u16 {
+    let list = if total >= 72 { 34 } else { total / 3 };
+    if !lyrics {
+        return list;
+    }
+    let want = (u32::from(total) * 2 / 5).clamp(34, 64) as u16;
+    want.min(total.saturating_sub(20)).max(list)
 }
 
 /// F7: an answer is applied only while the disc it was asked for is still
@@ -1823,5 +2101,206 @@ mod tests {
             Some(1)
         );
         assert!(aw.is_none());
+    }
+
+    fn disc3(id: &str) -> DiscInfo {
+        let t = |number: u8, start: u32, is_data: bool| TrackInfo {
+            number,
+            start_lba: start,
+            sectors: 75 * 200,
+            is_data,
+        };
+        DiscInfo {
+            tracks: vec![t(1, 0, false), t(2, 15_000, false), t(3, 30_000, true)],
+            lead_out_lba: 45_000,
+            disc_id: id.into(),
+            cddb_id: 1,
+        }
+    }
+
+    fn meta_tracks() -> DiscMeta {
+        DiscMeta {
+            artist: "Album Artist".into(),
+            album: "The Album".into(),
+            tracks: vec![
+                crate::meta::TrackMeta {
+                    title: "First".into(),
+                    artist: None,
+                },
+                crate::meta::TrackMeta {
+                    title: "Second".into(),
+                    artist: Some("Guest".into()),
+                },
+            ],
+            ..meta("The Album")
+        }
+    }
+
+    #[test]
+    fn lyrics_query_uses_track_artist_with_album_fallback() {
+        let d = disc3("d");
+        let m = meta_tracks();
+        let q0 = lyrics_query_for(&d, Some(&m), 0).unwrap();
+        assert_eq!(q0.artist, "Album Artist");
+        assert_eq!(q0.title, "First");
+        assert_eq!(q0.album, "The Album");
+        assert_eq!(q0.duration_secs, 200);
+        let q1 = lyrics_query_for(&d, Some(&m), 1).unwrap();
+        assert_eq!(q1.artist, "Guest");
+        assert_eq!(q1.title, "Second");
+        // No metadata, a data track, or an index past the disc: no query.
+        assert_eq!(lyrics_query_for(&d, None, 0), None);
+        assert_eq!(lyrics_query_for(&d, Some(&m), 2), None);
+        assert_eq!(lyrics_query_for(&d, Some(&m), 9), None);
+        // Metadata without the track (short list) or with a blank title.
+        let mut short = meta_tracks();
+        short.tracks.truncate(1);
+        assert_eq!(lyrics_query_for(&d, Some(&short), 1), None);
+        short.tracks[0].title = "  ".into();
+        assert_eq!(lyrics_query_for(&d, Some(&short), 0), None);
+    }
+
+    #[test]
+    fn lyrics_ask_is_stable_across_seeks_and_changes_with_track_or_meta() {
+        let d = disc3("d");
+        let m = meta_tracks();
+        let ask = |cur, meta: Option<&DiscMeta>, st| lyrics_ask_for(Some(&d), cur, meta, st, false);
+        // Nothing playing / no disc: nothing to show.
+        assert_eq!(ask(None, Some(&m), MetaState::Loaded), None);
+        assert_eq!(
+            lyrics_ask_for(None, Some(0), Some(&m), MetaState::Loaded, false),
+            None
+        );
+        // A seek re-runs play_index_at on the same track: the ask is equal.
+        let a = ask(Some(0), Some(&m), MetaState::Loaded).unwrap();
+        assert_eq!(ask(Some(0), Some(&m), MetaState::Loaded), Some(a.clone()));
+        assert_eq!(
+            a.key,
+            LyricsKey {
+                disc_id: "d".into(),
+                track: 0
+            }
+        );
+        assert_eq!(a.track_no, 1);
+        assert!(!a.meta_pending);
+        // Another track, or the same index on another disc, differs.
+        assert_ne!(ask(Some(1), Some(&m), MetaState::Loaded), Some(a.clone()));
+        let other = disc3("e");
+        assert_ne!(
+            lyrics_ask_for(Some(&other), Some(0), Some(&m), MetaState::Loaded, false),
+            Some(a.clone())
+        );
+        // Metadata arriving late changes the ask (pending -> query).
+        let before = ask(Some(0), None, MetaState::Looking).unwrap();
+        assert!(before.meta_pending);
+        assert_eq!(before.query, None);
+        assert_ne!(Some(before), ask(Some(0), Some(&m), MetaState::Loaded));
+        // Retrying is still pending; a final NotFound is not.
+        let retry = MetaState::Retrying {
+            attempt: 1,
+            next_at: Instant::now(),
+        };
+        assert!(ask(Some(0), None, retry).unwrap().meta_pending);
+        assert!(
+            !ask(Some(0), None, MetaState::NotFound)
+                .unwrap()
+                .meta_pending
+        );
+        // Demo metadata is fixed, so it is never pending.
+        assert!(
+            !lyrics_ask_for(Some(&d), Some(0), None, MetaState::Looking, true)
+                .unwrap()
+                .meta_pending
+        );
+    }
+
+    #[test]
+    fn lyrics_action_per_ask() {
+        let d = disc3("d");
+        let m = meta_tracks();
+        let with_meta =
+            lyrics_ask_for(Some(&d), Some(1), Some(&m), MetaState::Loaded, false).unwrap();
+        match lyrics_action(&with_meta, false) {
+            LyricsAction::Request(r) => {
+                assert_eq!(r.key, with_meta.key);
+                assert_eq!(r.track_no, 2);
+                assert_eq!(r.query.as_ref().map(|q| q.title.as_str()), Some("Second"));
+                assert!(!r.demo);
+            }
+            other => panic!("expected a request, got {other:?}"),
+        }
+        let pending = lyrics_ask_for(Some(&d), Some(0), None, MetaState::Looking, false).unwrap();
+        assert!(matches!(lyrics_action(&pending, false), LyricsAction::Wait));
+        let unknown = lyrics_ask_for(Some(&d), Some(0), None, MetaState::NotFound, false).unwrap();
+        assert!(matches!(
+            lyrics_action(&unknown, false),
+            LyricsAction::Show(LyricsState::NoMeta)
+        ));
+        // Demo always asks the thread (which answers offline from demo::lyrics).
+        match lyrics_action(&unknown, true) {
+            LyricsAction::Request(r) => assert!(r.demo),
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_lyrics_answer_is_dropped() {
+        let key = |disc: &str, track| LyricsKey {
+            disc_id: disc.into(),
+            track,
+        };
+        let ans = LyricsAnswer {
+            key: key("d", 1),
+            state: LyricsState::NotFound,
+        };
+        assert!(accepts_lyrics_answer(Some(&key("d", 1)), &ans));
+        assert!(!accepts_lyrics_answer(Some(&key("d", 2)), &ans));
+        assert!(!accepts_lyrics_answer(Some(&key("e", 1)), &ans));
+        assert!(!accepts_lyrics_answer(None, &ans));
+    }
+
+    /// The demo answer goes through the real worker thread and comes back
+    /// with the key of the newest request.
+    #[test]
+    fn demo_request_round_trips_through_the_worker() {
+        let (tx, rx) = channel();
+        let worker = lyrics_worker::spawn(tx);
+        let d = disc3("demo");
+        let ask = lyrics_ask_for(Some(&d), Some(1), None, MetaState::Looking, true).unwrap();
+        let LyricsAction::Request(req) = lyrics_action(&ask, true) else {
+            panic!("demo must ask the thread");
+        };
+        worker.request(req);
+        let ans = rx.recv_timeout(Duration::from_secs(5)).expect("answer");
+        assert_eq!(ans.key, ask.key);
+        assert_eq!(ans.state, demo::lyrics(1));
+    }
+
+    #[test]
+    fn offset_steps_and_clamps() {
+        assert_eq!(shifted_offset(0, LYRICS_OFFSET_STEP_MS), 250);
+        assert_eq!(shifted_offset(250, -LYRICS_OFFSET_STEP_MS), 0);
+        assert_eq!(shifted_offset(0, -LYRICS_OFFSET_STEP_MS), -250);
+        assert_eq!(shifted_offset(59_900, 250), LYRICS_OFFSET_MAX_MS);
+        assert_eq!(shifted_offset(-59_900, -250), -LYRICS_OFFSET_MAX_MS);
+        assert_eq!(shifted_offset(i32::MAX, 250), LYRICS_OFFSET_MAX_MS);
+    }
+
+    #[test]
+    fn right_column_widths_follow_the_plan() {
+        // The track list stays at 34 (a third on narrow terminals).
+        assert_eq!(right_column_width(80, false), 34);
+        assert_eq!(right_column_width(200, false), 34);
+        assert_eq!(right_column_width(60, false), 20);
+        // Lyrics: about 40 %, between 34 and 64 columns.
+        assert_eq!(right_column_width(80, true), 34);
+        assert_eq!(right_column_width(100, true), 40);
+        assert_eq!(right_column_width(140, true), 56);
+        assert_eq!(right_column_width(200, true), 64);
+        assert_eq!(right_column_width(400, true), 64);
+        // The left column always keeps at least 20.
+        assert_eq!(right_column_width(50, true), 30);
+        assert!(right_column_width(30, true) <= 10);
+        assert_eq!(right_column_width(0, true), 0);
     }
 }

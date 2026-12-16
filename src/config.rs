@@ -138,7 +138,8 @@ pub struct Config {
     pub cover: bool,
     /// Cover renderer: "auto" | "kitty" | "braille" | "ascii".
     pub cover_renderer: CoverRenderer,
-    /// Global lyrics sync offset in milliseconds (positive: lyrics later).
+    /// Global lyrics sync offset in milliseconds, added to the playback
+    /// position (positive: lyrics shown earlier).
     /// Set by hand only; never written back by the app.
     pub lyrics_offset_ms: i32,
 }

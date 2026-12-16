@@ -1,6 +1,7 @@
 //! All rendering. The layout: now-playing + visualizer on the left, track list
 //! on the right, one status line at the bottom, overlays on top.
 
+pub mod lyrics;
 pub mod platformer;
 pub mod viz;
 
@@ -60,13 +61,24 @@ fn block<'a>(theme: &Theme, title: String) -> Block<'a> {
 }
 
 fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
-    let list_w = if area.width >= 72 { 34 } else { area.width / 3 };
+    let right_w = crate::app::right_column_width(area.width, app.lyrics_on);
     let [left, right] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(list_w)]).areas(area);
+        Layout::horizontal([Constraint::Min(20), Constraint::Length(right_w)]).areas(area);
     let [np, vz] = Layout::vertical([Constraint::Length(8), Constraint::Min(4)]).areas(left);
 
     draw_now_playing(f, app, theme, np);
-    draw_tracks(f, app, theme, right);
+    if app.lyrics_on {
+        let now = std::time::Instant::now();
+        let dt = app
+            .lyrics_last_draw
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.0);
+        app.lyrics_last_draw = Some(now);
+        let pos_ms = app.lyrics_pos_ms();
+        lyrics::draw(f, &mut app.lyrics_view, theme, right, pos_ms, dt);
+    } else {
+        draw_tracks(f, app, theme, right);
+    }
 
     // Visualizer pane.
     let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
@@ -357,7 +369,11 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  ␣ play   n/p track   R rip   v viz   t theme   ? keys",
+            if app.lyrics_on {
+                "  ␣ play   n/p track   ↑↓ scroll   [/] sync   l tracks   ? keys"
+            } else {
+                "  ␣ play   n/p track   l lyrics   R rip   v viz   t theme   ? keys"
+            },
             Style::new().fg(theme.dim),
         ),
     ]);
@@ -572,7 +588,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         ("enter", "play selected track", "r", "repeat off/track/disc"),
         ("x", "stop", "t", "next theme"),
         ("n / p", "next / previous track", "v", "next visualizer"),
-        ("↑ / ↓", "select track", "e", "eject / close tray"),
+        ("↑ / ↓", "select track / scroll", "e", "eject / close tray"),
         ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
         ("< / >", "seek ±30 s", "?", "toggle this help"),
         ("+ / -", "volume up / down", "q", "quit"),
@@ -583,8 +599,20 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
             "rip disc (audio/game/movie)",
         ),
         ("m", "look metadata up again", "D", "demo: cycle disc type"),
+        (
+            "l",
+            "track list / lyrics",
+            "[ / ]",
+            "lyrics sync -/+ 0.25 s",
+        ),
+        (
+            "PgUp/Dn",
+            "scroll lyrics a page",
+            "Home/End",
+            "lyrics top / bottom",
+        ),
     ];
-    let w = 62.min(area.width.saturating_sub(2));
+    let w = 72.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width - w) / 2,
@@ -599,9 +627,9 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
     for (k1, d1, k2, d2) in ROWS {
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(format!("{k1:<7}"), key_style),
+            Span::styled(format!("{k1:<8}"), key_style),
             Span::styled(format!("{d1:<23}"), Style::new().fg(theme.fg)),
-            Span::styled(format!("{k2:<7}"), key_style),
+            Span::styled(format!("{k2:<9}"), key_style),
             Span::styled(d2.to_string(), Style::new().fg(theme.fg)),
         ]));
     }
