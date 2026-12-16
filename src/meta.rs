@@ -136,6 +136,22 @@ pub fn lookup(disc: &DiscInfo, skip_cache: bool) -> Result<DiscMeta, LookupError
     )
 }
 
+/// Like `lookup`, but with a MusicBrainz disc-ID response that was already
+/// fetched (`--demo --disc-id` fetches it for the TOC), so MusicBrainz is not
+/// asked a second time. Cache, migration and gnudb fallback rules are the same.
+pub fn lookup_prefetched(
+    disc: &DiscInfo,
+    mb_json: &serde_json::Value,
+) -> Result<DiscMeta, LookupError> {
+    let cache = cache_path(&disc.disc_id);
+    lookup_with(
+        cache.as_deref(),
+        false,
+        || parse_musicbrainz(mb_json, disc),
+        || gnudb(disc),
+    )
+}
+
 /// The lookup logic with the cache location and both services injected, so it
 /// can be tested without a network or the real cache directory.
 fn lookup_with(

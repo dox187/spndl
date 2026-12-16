@@ -21,8 +21,18 @@ cargo install --path spndl        # puts `spndl` in ~/.cargo/bin
 ```
 spndl            # play CDs from /dev/sr0 (or `device` in config)
 spndl --demo     # no drive? full app with a built-in synthesized demo disc
+spndl --demo --disc-id <MusicBrainz disc ID>   # demo disc shaped like a real CD
 spndl -d /dev/sr1
 ```
+
+`--disc-id` (only together with `--demo`) is a developer aid for trying the
+network path without a disc: spndl asks MusicBrainz for that disc ID once at
+start, builds the demo disc's track lengths from the `offsets`/`sectors` of the
+answer, and shows the real album, artist and track titles (through the normal
+metadata cache in `~/.cache/spndl/`). The sound is still the synthesizer. It
+needs the network; a failed TOC fetch prints an error and exits, while a failed
+metadata lookup falls back to "Track N" titles. Disc IDs can be found on any
+MusicBrainz release page under "Disc IDs".
 
 With no disc loaded it sits on a themed "insert an audio CD" screen and
 auto-detects the disc within a second of the tray closing. For real discs

@@ -445,7 +445,7 @@ impl App {
     /// The `m` key: look the metadata up again, skipping the cache.
     fn manual_lookup(&mut self) {
         if self.demo {
-            self.set_status("demo: metadata is built in");
+            self.set_status("demo: metadata is fixed for this session");
             return;
         }
         let Some(disc) = self.disc.clone() else {

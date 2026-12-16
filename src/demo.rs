@@ -46,7 +46,8 @@ pub fn set_real_disc(real: RealDemoDisc) {
 }
 
 /// Build the demo disc for a MusicBrainz disc ID: fetch the TOC from MusicBrainz,
-/// then the disc metadata through the normal lookup (cache, MusicBrainz, gnudb).
+/// then take the disc metadata through the normal lookup rules (cache, the same
+/// MusicBrainz answer, gnudb).
 /// If only the metadata lookup fails, placeholder titles are used so the demo
 /// disc still plays.
 pub fn fetch_real_disc(disc_id: &str) -> Result<RealDemoDisc> {
@@ -64,12 +65,8 @@ pub fn fetch_real_disc(disc_id: &str) -> Result<RealDemoDisc> {
     .with_context(|| format!("MusicBrainz lookup of disc ID {disc_id}"))?;
     let disc = disc_from_musicbrainz_toc(&json, disc_id)?;
 
-    // MusicBrainz asks for at most about one request per second; the lookup
-    // below asks again unless the answer is already cached.
-    if !cache::disc_meta_path(disc_id).is_some_and(|p| p.exists()) {
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-    }
-    let meta = match meta::lookup(&disc, false) {
+    // Reuse the answer for the metadata, so an uncached disc costs one request.
+    let meta = match meta::lookup_prefetched(&disc, &json) {
         Ok(m) if m.tracks.len() == disc.tracks.len() => m,
         Ok(m) => {
             eprintln!(
