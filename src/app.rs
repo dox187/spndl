@@ -386,7 +386,13 @@ impl App {
     /// `skip_cache` is true for a manual retry (the `m` key). The single entry
     /// point for lookups: the `m` key and the retry timer both come through here.
     fn start_lookup(&mut self, disc: &DiscInfo, skip_cache: bool) {
-        self.meta_state = MetaState::Looking;
+        meta_transition(
+            &mut self.meta_state,
+            &mut self.meta_attempt,
+            MetaInput::Started { manual: skip_cache },
+            self.meta.is_some(),
+            Instant::now(),
+        );
         meta::spawn_lookup(disc.clone(), self.meta_tx.clone(), skip_cache);
     }
 
@@ -423,7 +429,6 @@ impl App {
             self.set_status("no audio disc to look up");
             return;
         };
-        self.meta_attempt = 0;
         self.start_lookup(&disc, true);
         self.set_status("looking up metadata…");
     }
@@ -432,30 +437,29 @@ impl App {
     fn apply_meta_event(&mut self, ev: MetaEvent) {
         match ev {
             MetaEvent::Loaded { meta: m, .. } => {
+                meta_transition(
+                    &mut self.meta_state,
+                    &mut self.meta_attempt,
+                    MetaInput::Loaded,
+                    true,
+                    Instant::now(),
+                );
                 self.set_status(format!("{} — {}  [{}]", m.artist, m.album, m.source));
                 refresh_rip_meta(&mut self.rip, &m);
                 self.meta = Some(m);
-                self.meta_state = MetaState::Loaded;
-                self.meta_attempt = 0;
                 self.on_meta_applied();
             }
             MetaEvent::Failed { error, .. } => {
-                let (state, attempt) =
-                    state_after_failure(self.meta_attempt, &error, Instant::now());
-                self.meta_attempt = attempt;
-                // A failed manual refresh must not demote metadata we already have.
-                self.meta_state = if self.meta.is_some() {
-                    MetaState::Loaded
-                } else {
-                    state
-                };
-                self.set_status(match error {
-                    LookupError::NotFound(_) => "metadata: not found, m to retry",
-                    LookupError::Transport(_) if self.meta.is_some() => {
-                        "metadata: network error, keeping current"
-                    }
-                    LookupError::Transport(_) => "metadata: network error, retrying",
-                });
+                let status = meta_transition(
+                    &mut self.meta_state,
+                    &mut self.meta_attempt,
+                    MetaInput::Failed(&error),
+                    self.meta.is_some(),
+                    Instant::now(),
+                );
+                if let Some(text) = status {
+                    self.set_status(text);
+                }
             }
         }
     }
@@ -1053,6 +1057,60 @@ fn state_after_failure(prev_attempt: u32, error: &LookupError, now: Instant) -> 
     }
 }
 
+/// An input to the F6 lookup state machine of the current disc.
+#[derive(Clone, Copy, Debug)]
+enum MetaInput<'a> {
+    /// A lookup was started; `manual` (the `m` key) resets the failure counter.
+    Started { manual: bool },
+    /// The lookup answered with metadata.
+    Loaded,
+    /// The lookup failed.
+    Failed(&'a LookupError),
+}
+
+/// F6: advance the lookup state of the current disc. `have_meta` says whether
+/// metadata is already shown (a failed manual refresh must not demote it).
+/// Returns the status-line text for a failure, `None` otherwise.
+fn meta_transition(
+    state: &mut MetaState,
+    attempt: &mut u32,
+    input: MetaInput,
+    have_meta: bool,
+    now: Instant,
+) -> Option<&'static str> {
+    match input {
+        MetaInput::Started { manual } => {
+            if manual {
+                *attempt = 0;
+            }
+            *state = MetaState::Looking;
+            None
+        }
+        MetaInput::Loaded => {
+            *attempt = 0;
+            *state = MetaState::Loaded;
+            None
+        }
+        MetaInput::Failed(error) if have_meta => {
+            *attempt = 0;
+            *state = MetaState::Loaded;
+            Some(match error {
+                LookupError::NotFound(_) => "metadata: not found, keeping current",
+                LookupError::Transport(_) => "metadata: network error, keeping current",
+            })
+        }
+        MetaInput::Failed(error) => {
+            let (next, n) = state_after_failure(*attempt, error, now);
+            *state = next;
+            *attempt = n;
+            Some(match error {
+                LookupError::NotFound(_) => "metadata: not found, m to retry",
+                LookupError::Transport(_) => "metadata: network error, retrying",
+            })
+        }
+    }
+}
+
 /// F9: the parenthesised text of the album line while no metadata is known.
 fn meta_state_text(state: MetaState, now: Instant) -> Option<String> {
     match state {
@@ -1190,6 +1248,89 @@ mod tests {
                 next_at: now + Duration::from_secs(60)
             }
         );
+    }
+
+    #[test]
+    fn state_machine_sequence() {
+        let now = Instant::now();
+        let mut st = MetaState::Looking;
+        let mut n = 0;
+        let start = |st: &mut MetaState, n: &mut u32, manual| {
+            meta_transition(st, n, MetaInput::Started { manual }, false, now)
+        };
+        let fail = |st: &mut MetaState, n: &mut u32, e: &LookupError| {
+            meta_transition(st, n, MetaInput::Failed(e), false, now)
+        };
+
+        // Looking + Transport -> Retrying attempt 1.
+        start(&mut st, &mut n, false);
+        assert_eq!(st, MetaState::Looking);
+        assert_eq!(
+            fail(&mut st, &mut n, &transport()),
+            Some("metadata: network error, retrying")
+        );
+        assert!(matches!(st, MetaState::Retrying { attempt: 1, .. }));
+        // Automatic retry keeps the counter; the next failure is attempt 2.
+        start(&mut st, &mut n, false);
+        assert_eq!(st, MetaState::Looking);
+        fail(&mut st, &mut n, &transport());
+        assert_eq!(
+            st,
+            MetaState::Retrying {
+                attempt: 2,
+                next_at: now + Duration::from_secs(10)
+            }
+        );
+        // Loaded resets the counter.
+        start(&mut st, &mut n, false);
+        meta_transition(&mut st, &mut n, MetaInput::Loaded, true, now);
+        assert_eq!(st, MetaState::Loaded);
+        assert_eq!(n, 0);
+
+        // A manual start from Retrying goes to Looking and resets the counter.
+        let mut st = MetaState::Looking;
+        let mut n = 0;
+        fail(&mut st, &mut n, &transport());
+        start(&mut st, &mut n, false);
+        fail(&mut st, &mut n, &transport());
+        assert_eq!(n, 2);
+        start(&mut st, &mut n, true);
+        assert_eq!((st, n), (MetaState::Looking, 0));
+        fail(&mut st, &mut n, &transport());
+        assert!(matches!(st, MetaState::Retrying { attempt: 1, .. }));
+
+        // Looking + NotFound -> NotFound; `m` still works from there.
+        let mut st = MetaState::Looking;
+        let mut n = 0;
+        let nf = LookupError::NotFound("none".into());
+        assert_eq!(
+            fail(&mut st, &mut n, &nf),
+            Some("metadata: not found, m to retry")
+        );
+        assert_eq!(st, MetaState::NotFound);
+        start(&mut st, &mut n, true);
+        assert_eq!(st, MetaState::Looking);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_loaded_metadata() {
+        let now = Instant::now();
+        let mut st = MetaState::Loaded;
+        let mut n = 0;
+        meta_transition(
+            &mut st,
+            &mut n,
+            MetaInput::Started { manual: true },
+            true,
+            now,
+        );
+        let msg = meta_transition(&mut st, &mut n, MetaInput::Failed(&transport()), true, now);
+        assert_eq!(st, MetaState::Loaded);
+        assert_eq!(msg, Some("metadata: network error, keeping current"));
+        let nf = LookupError::NotFound("none".into());
+        let msg = meta_transition(&mut st, &mut n, MetaInput::Failed(&nf), true, now);
+        assert_eq!(st, MetaState::Loaded);
+        assert_eq!(msg, Some("metadata: not found, keeping current"));
     }
 
     #[test]
