@@ -621,7 +621,7 @@ mod tests {
                 None,
             );
             assert!(sq.width > 0 && sq.height > 0);
-            assert!(sq.bottom() <= area.bottom() - 1, "caption row stays free");
+            assert!(sq.bottom() < area.bottom(), "caption row stays free");
             assert!(text_of(&buf, 13).contains(want), "{state:?}");
             // The disc put something on the screen.
             let drawn = (0..13).any(|y| text_of(&buf, y).trim() != "");
