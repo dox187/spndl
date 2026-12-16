@@ -4,9 +4,6 @@
 //! glide toward it; plain lyrics scroll only by hand. All wrap and scroll maths
 //! lives in small pure functions so it can be tested without a terminal.
 
-// Wired in by the keys/layout step; drop this allow once it is.
-#![allow(dead_code)]
-
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -136,6 +133,11 @@ impl LyricsView {
         let (_, max) = self.scroll_bounds();
         self.scroll = max;
         self.after_manual_scroll();
+    }
+
+    /// Text rows visible at the last draw (the page size of PgUp / PgDn).
+    pub fn page_rows(&self) -> u16 {
+        self.viewport_rows
     }
 
     /// Reset for a new track (scroll to top, clear pause, drop the wrap cache).
@@ -298,7 +300,7 @@ pub fn title(view: &LyricsView) -> String {
 /// Message lines for the states that have no lyrics to show.
 fn state_message(state: &LyricsState) -> Vec<String> {
     match state {
-        LyricsState::Idle => Vec::new(),
+        LyricsState::Idle => vec!["Lyrics appear when a track plays".into()],
         LyricsState::Loading => vec!["Searching for lyrics…".into()],
         LyricsState::Ready(_) | LyricsState::NotFound => {
             vec!["No lyrics found for this track".into()]

@@ -38,7 +38,10 @@ pub struct Candidate {
     pub track_name: String,
     #[serde(default)]
     pub artist_name: String,
+    /// Part of the record; not used for scoring (albums differ between
+    /// editions far more often than titles do).
     #[serde(default)]
+    #[allow(dead_code)]
     pub album_name: String,
     #[serde(default)]
     pub duration: Option<f64>,
@@ -293,24 +296,12 @@ fn search(query: &LyricsQuery, title: &str, get: &mut Getter) -> Result<Option<F
         Err(e) if e.is_not_found() => return Ok(None),
         Err(e) => return Err(e),
     };
-    let candidates = parse_candidates(&v);
-    // A candidate without any text carries nothing; try the next best one.
-    let mut usable: Vec<&Candidate> = candidates
-        .iter()
-        .filter(|c| score(query, c) >= 0.0)
+    // A candidate without any text carries nothing; only the others compete.
+    let usable: Vec<Candidate> = parse_candidates(&v)
+        .into_iter()
+        .filter(|c| c.instrumental || has_text(&c.synced_lyrics) || has_text(&c.plain_lyrics))
         .collect();
-    usable.sort_by(|a, b| {
-        score(query, b)
-            .partial_cmp(&score(query, a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for c in usable {
-        match to_fetched(query, c) {
-            Fetched::NotFound => continue,
-            other => return Ok(Some(other)),
-        }
-    }
-    Ok(None)
+    Ok(pick(query, &usable).map(|c| to_fetched(query, c)))
 }
 
 #[cfg(test)]

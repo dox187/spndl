@@ -46,6 +46,12 @@ pub fn set_real_disc(real: RealDemoDisc) {
     let _ = REAL_DISC.set(real);
 }
 
+/// `true` once `--disc-id` has set a real disc: its metadata is real, so its
+/// lyrics are looked up for real too (the sound stays the synthesizer).
+pub fn has_real_disc() -> bool {
+    REAL_DISC.get().is_some()
+}
+
 /// Build the demo disc for a MusicBrainz disc ID: fetch the TOC from MusicBrainz,
 /// then take the disc metadata through the normal lookup rules (cache, the same
 /// MusicBrainz answer, gnudb).
@@ -235,7 +241,6 @@ const LYRIC_LINES: &[&str] = &[
 /// the track's beats (`params(track).bpm`), so the highlight steps with the
 /// kick. Track 4 gives plain text only and track 8 is instrumental; other
 /// indexes, including out-of-range ones, give timed text.
-#[allow(dead_code)] // wired in by the App integration step
 pub fn lyrics(track: usize) -> LyricsState {
     if track == INSTRUMENTAL_TRACK {
         return LyricsState::Instrumental;
@@ -480,6 +485,23 @@ mod tests {
         let l = ready(0);
         assert!(l.lines[0].at_ms.unwrap() > 0);
         assert!(!l.lines[0].text.is_empty());
+    }
+
+    /// The highlight steps on the beat: `current_line` moves to line `i`
+    /// exactly at its beat and stays there until the next one.
+    #[test]
+    fn demo_lyrics_highlight_steps_with_current_line() {
+        let l = ready(2);
+        assert_eq!(l.current_line(0), None);
+        let first = i64::from(l.lines[0].at_ms.unwrap());
+        assert_eq!(l.current_line(first - 1), None);
+        for i in 0..l.lines.len() - 1 {
+            let at = i64::from(l.lines[i].at_ms.unwrap());
+            let next = i64::from(l.lines[i + 1].at_ms.unwrap());
+            assert_eq!(l.current_line(at), Some(i));
+            assert_eq!(l.current_line(next - 1), Some(i));
+        }
+        assert_eq!(l.current_line(i64::MAX / 2), Some(l.lines.len() - 1));
     }
 
     #[test]

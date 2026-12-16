@@ -8,9 +8,6 @@
 //! - `cache`  : `~/.cache/spndl/lyrics/<disc_id>/<NN>.json`
 //! - `worker` : the long-lived lyrics thread and its request/answer channels
 
-// Callers (App, the pane) land in later steps; drop this allow once they do.
-#![allow(dead_code)]
-
 pub mod cache;
 pub mod lrc;
 pub mod lrclib;
