@@ -579,14 +579,14 @@ impl App {
     }
 
     /// Playback position for the lyrics pane in ms, without offsets; 0 unless
-    /// the shown lyrics belong to the playing track.
+    /// the shown lyrics belong to the track the sound is on (see
+    /// [`lyrics_pos_for`]).
     pub fn lyrics_pos_ms(&self) -> i64 {
-        match (&self.lyrics_view.key, self.current) {
-            (Some(k), Some(cur)) if k.track == cur => {
-                (self.player.shared.pos_secs() * 1000.0) as i64
-            }
-            _ => 0,
-        }
+        lyrics_pos_for(
+            self.lyrics_view.key.as_ref(),
+            self.current,
+            self.player.shared.snapshot(),
+        )
     }
 
     /// Retry timer: while the disc stays in the drive, re-run a failed lookup
@@ -1378,6 +1378,21 @@ fn lyrics_action(ask: &LyricsAsk, demo: bool) -> LyricsAction {
 /// the same track arrive in request order, so the newest one wins.)
 fn accepts_lyrics_answer(shown: Option<&LyricsKey>, ans: &LyricsAnswer) -> bool {
     shown == Some(&ans.key)
+}
+
+/// The lyrics clock: position of `snap` in ms when the shown lyrics are for
+/// the current track and the player's snapshot is on that track too, else 0.
+/// Track and position are read as one unit because in a gapless run the
+/// player crosses into the next track on its own (`current` follows only
+/// before each draw), and right after a `Play` the snapshot can still show
+/// the previous track; either way the position belongs to another track.
+fn lyrics_pos_for(shown: Option<&LyricsKey>, current: Option<usize>, snap: Snapshot) -> i64 {
+    match (shown, current) {
+        (Some(k), Some(cur)) if k.track == cur && snap.track_index == cur => {
+            (snap.pos_frames as f64 * 1000.0 / f64::from(SRC_RATE)) as i64
+        }
+        _ => 0,
+    }
 }
 
 /// New track offset after a `[` / `]` press, kept within +-60 s.
@@ -2274,6 +2289,29 @@ mod tests {
         let ans = rx.recv_timeout(Duration::from_secs(5)).expect("answer");
         assert_eq!(ans.key, ask.key);
         assert_eq!(ans.state, demo::lyrics(1));
+    }
+
+    #[test]
+    fn lyrics_clock_reads_track_and_position_from_one_snapshot() {
+        let key = |track| LyricsKey {
+            disc_id: "d".into(),
+            track,
+        };
+        let at = |track_index, secs: u64| Snapshot {
+            state: State::Playing,
+            track_index,
+            pos_frames: secs * SRC_RATE as u64,
+        };
+        assert_eq!(lyrics_pos_for(Some(&key(1)), Some(1), at(1, 12)), 12_000);
+        // Gapless: the player already plays track 2, `current` still says 1;
+        // that position belongs to track 2, not to the shown lyrics.
+        assert_eq!(lyrics_pos_for(Some(&key(1)), Some(1), at(2, 0)), 0);
+        // Right after a Play of track 3 the snapshot still shows track 1.
+        assert_eq!(lyrics_pos_for(Some(&key(3)), Some(3), at(1, 95)), 0);
+        // Lyrics of another track, or nothing playing.
+        assert_eq!(lyrics_pos_for(Some(&key(0)), Some(1), at(1, 12)), 0);
+        assert_eq!(lyrics_pos_for(None, Some(1), at(1, 12)), 0);
+        assert_eq!(lyrics_pos_for(Some(&key(1)), None, at(1, 12)), 0);
     }
 
     #[test]
