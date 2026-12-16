@@ -119,6 +119,27 @@ fn playback_status(shared: &Shared) -> &'static str {
     }
 }
 
+/// `file://` URL for a local path: absolute only, percent-encoded per RFC 3986
+/// (unreserved characters and `/` stay literal). `None` for relative paths.
+// Callers land in step C7 (wiring); drop this allow once they do.
+#[allow(dead_code)]
+pub fn file_url(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                url.push(b as char)
+            }
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(url)
+}
+
 fn metadata_map(now: &NowPlaying) -> HashMap<String, OwnedValue> {
     let mut m = HashMap::new();
     let mut put = |k: &str, v: Value<'_>| {
@@ -143,6 +164,9 @@ fn metadata_map(now: &NowPlaying) -> HashMap<String, OwnedValue> {
         put("xesam:artist", Value::from(vec![now.artist.clone()]));
         if let Some(n) = now.track_number {
             put("xesam:trackNumber", Value::from(n as i32));
+        }
+        if let Some(url) = &now.art_url {
+            put("mpris:artUrl", Value::from(url.clone()));
         }
     }
     m
@@ -363,4 +387,54 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn file_url_encodes_special_characters() {
+        assert_eq!(
+            file_url(Path::new("/home/u/.cache/spndl/covers/a b#c%é.jpg")).as_deref(),
+            Some("file:///home/u/.cache/spndl/covers/a%20b%23c%25%C3%A9.jpg")
+        );
+        assert_eq!(
+            file_url(Path::new("/tmp/plain-1_2.png")).as_deref(),
+            Some("file:///tmp/plain-1_2.png")
+        );
+    }
+
+    #[test]
+    fn file_url_rejects_relative_paths() {
+        assert_eq!(file_url(Path::new("covers/a.jpg")), None);
+    }
+
+    fn playing(art_url: Option<String>, track: Option<u32>) -> NowPlaying {
+        NowPlaying {
+            title: "T".into(),
+            artist: "A".into(),
+            album: "B".into(),
+            length_secs: 10,
+            track_number: track,
+            art_url,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn metadata_contains_art_url_when_set() {
+        let url = "file:///tmp/c.jpg".to_string();
+        let m = metadata_map(&playing(Some(url.clone()), Some(1)));
+        let v = m.get("mpris:artUrl").expect("artUrl present");
+        assert_eq!(<&str>::try_from(v).unwrap(), url);
+    }
+
+    #[test]
+    fn metadata_omits_art_url_when_unset_or_no_track() {
+        assert!(!metadata_map(&playing(None, Some(1))).contains_key("mpris:artUrl"));
+        let m = metadata_map(&playing(Some("file:///tmp/c.jpg".into()), None));
+        assert!(!m.contains_key("mpris:artUrl"));
+    }
 }
