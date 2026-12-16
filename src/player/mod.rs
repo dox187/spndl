@@ -3,14 +3,14 @@
 //!
 //! Data path: source (direct disc reads, cdparanoia or demo synth; 44.1 kHz stereo f32)
 //!   -> optional linear resampler (if the output device isn't at 44.1 kHz)
-//!   -> ring buffer -> cpal callback (volume, visualizer tap, position count).
+//!   -> ring buffer with track markers -> cpal callback (volume, visualizer
+//!   tap, position count, track switch at markers).
 
+mod dump;
 pub mod source;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed,
-};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -57,8 +57,6 @@ pub enum Cmd {
     /// reading at the next boundary and end the run there (`TrackEnded`); if
     /// the engine already read past a boundary, the ring is cut at the first
     /// marker (G7). Default until first sent: `false`.
-    // Sent by the app from G6 on.
-    #[allow(dead_code)]
     Continue(bool),
     Stop,
     Shutdown,
@@ -83,36 +81,51 @@ pub struct Snapshot {
     pub pos_frames: u64,
 }
 
+/// Track and position counters, written by the output callback (at markers
+/// and after every block) and by the engine (`Play`, `Stop`), always under
+/// the ring lock first; read as one unit by `Shared::snapshot()`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pos {
+    track_index: usize,
+    /// Source-domain frame within `track_index` the device count started at.
+    base_frames: u64,
+    /// Device-domain frames consumed by the output callback since then.
+    dev_frames: u64,
+}
+
 pub struct Shared {
     state: AtomicU8,
-    track_index: AtomicUsize,
-    /// Source-domain frame the current playback run started at.
-    base_frames: AtomicU64,
-    /// Device-domain frames consumed by the output callback since then.
-    dev_frames: AtomicU64,
+    /// Track and position; a tiny critical section, never held for long.
+    pos: Mutex<Pos>,
     dev_rate: AtomicU32,
     /// False after a start/seek until PRIME_SECS are buffered (or the source
     /// ended); the output plays silence without consuming meanwhile.
     primed: AtomicBool,
+    /// True once the run's source has delivered its last frame (end of run,
+    /// a stop at a boundary or a cut). Silence after that is the run's end,
+    /// not an underrun.
+    src_done: AtomicBool,
     pub volume: AtomicU8,
     /// Frames of silence emitted while playing and primed (ring ran dry).
     underrun: AtomicU64,
     /// Recent output samples for the visualizers.
     pub viz: Mutex<VecDeque<(f32, f32)>>,
+    /// G9 debug switch: consumed ring samples go to the dump writer thread.
+    dump: Option<dump::DumpTx>,
 }
 
 impl Shared {
     fn new(volume: u8) -> Self {
         Self {
             state: AtomicU8::new(State::Stopped as u8),
-            track_index: AtomicUsize::new(0),
-            base_frames: AtomicU64::new(0),
-            dev_frames: AtomicU64::new(0),
+            pos: Mutex::new(Pos::default()),
             dev_rate: AtomicU32::new(SRC_RATE),
             primed: AtomicBool::new(false),
+            src_done: AtomicBool::new(false),
             volume: AtomicU8::new(volume),
             underrun: AtomicU64::new(0),
             viz: Mutex::new(VecDeque::with_capacity(VIZ_CAP)),
+            dump: None,
         }
     }
 
@@ -128,18 +141,20 @@ impl Shared {
         self.state.store(s as u8, Relaxed);
     }
 
+    fn lock_pos(&self) -> std::sync::MutexGuard<'_, Pos> {
+        self.pos.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// State, track and position in one consistent read: the track index
     /// and the position always belong to each other, even while the output
     /// callback is switching tracks at a marker.
-    ///
-    /// Skeleton (pre-G5): plain separate loads, not yet consistent.
     pub fn snapshot(&self) -> Snapshot {
         let rate = self.dev_rate.load(Relaxed).max(1) as u64;
-        let dev = self.dev_frames.load(Relaxed);
+        let pos = *self.lock_pos();
         Snapshot {
             state: self.state(),
-            track_index: self.track_index.load(Relaxed),
-            pos_frames: self.base_frames.load(Relaxed) + dev * SRC_RATE as u64 / rate,
+            track_index: pos.track_index,
+            pos_frames: pos.base_frames + pos.dev_frames * SRC_RATE as u64 / rate,
         }
     }
 
@@ -150,8 +165,9 @@ impl Shared {
 
     /// Total frames of silence emitted while playing and primed since the
     /// player started (never reset). Non-zero means the buffer ran dry.
-    // Read by tests now; by the G9 debug switch later.
-    #[allow(dead_code)]
+    /// Silence after a run's source has ended is not counted. (The G9 dump
+    /// writes it to `<path>.underrun`; outside tests nothing reads this yet.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn underrun_frames(&self) -> u64 {
         self.underrun.load(Relaxed)
     }
@@ -172,7 +188,9 @@ impl Player {
     pub fn spawn(volume: u8) -> Player {
         let (tx, rx) = channel();
         let (etx, events) = channel();
-        let shared = Arc::new(Shared::new(volume.min(100)));
+        let mut shared = Shared::new(volume.min(100));
+        shared.dump = dump::from_env();
+        let shared = Arc::new(shared);
         let shared2 = shared.clone();
         let handle = std::thread::Builder::new()
             .name("player".into())
@@ -260,19 +278,18 @@ pub(crate) struct Ring {
     /// Interleaved stereo samples at the device rate.
     pub samples: VecDeque<f32>,
     /// Track boundaries waiting in `samples`, oldest first.
-    // Pushed by the engine and consumed by render() from G4/G5 on.
-    #[allow(dead_code)]
     pub markers: VecDeque<Marker>,
+    /// Output frames popped from `samples` since the last `clear()`: the
+    /// absolute frame number of the front of the ring.
+    pub head: u64,
 }
 
 /// A track boundary inside the ring.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Marker {
-    /// Output frames in `Ring::samples` before the boundary, counted from the
-    /// front of the ring at the time of reading (the G4/G5 implementer may
-    /// change this representation; it is private to this module).
-    pub frames_ahead: u64,
+    /// Absolute ring frame (see `Ring::head`) of the first frame of the new
+    /// track: the boundary sits right before it.
+    pub at: u64,
     /// Track that starts at the boundary.
     pub track_index: usize,
 }
@@ -281,6 +298,26 @@ impl Ring {
     fn clear(&mut self) {
         self.samples.clear();
         self.markers.clear();
+        self.head = 0;
+    }
+
+    /// Absolute ring frame just past the last buffered sample (where the
+    /// next pushed frame lands).
+    fn tail(&self) -> u64 {
+        self.head + (self.samples.len() / 2) as u64
+    }
+
+    /// G7: drop everything from the first marker on (the samples of the
+    /// buffered continuation and every later marker). Returns whether
+    /// anything was cut.
+    fn cut_at_first_marker(&mut self) -> bool {
+        let Some(m) = self.markers.front().copied() else {
+            return false;
+        };
+        let keep = (m.at.saturating_sub(self.head) * 2) as usize;
+        self.samples.truncate(keep);
+        self.markers.clear();
+        true
     }
 }
 
@@ -300,12 +337,31 @@ pub(crate) fn render(shared: &Shared, ring: &Mutex<Ring>, out: &mut [f32], chann
     // a whole period of silence.
     let mut ring = ring.lock().unwrap_or_else(|p| p.into_inner());
     let mut viz = shared.viz.try_lock().ok();
+    let mut dump = shared.dump.as_ref().map(|_| Vec::with_capacity(out.len()));
+    // Frames consumed since the last track switch in this block (or since
+    // the block started), and the track switched to, if any.
     let mut consumed = 0u64;
+    let mut switched: Option<usize> = None;
     let mut silent = 0u64;
     for frame in out.chunks_mut(channels) {
         if ring.samples.len() >= 2 {
-            let l = ring.samples.pop_front().unwrap_or(0.0) * gain;
-            let r = ring.samples.pop_front().unwrap_or(0.0) * gain;
+            // The frame at a marker is the first of a new track: switch
+            // before counting it. Several markers can wait, but never two at
+            // the same frame (a segment is at least one frame long); still,
+            // take every marker that is due.
+            while ring.markers.front().is_some_and(|m| m.at <= ring.head) {
+                let m = ring.markers.pop_front().unwrap();
+                switched = Some(m.track_index);
+                consumed = 0;
+            }
+            let l = ring.samples.pop_front().unwrap_or(0.0);
+            let r = ring.samples.pop_front().unwrap_or(0.0);
+            ring.head += 1;
+            if let Some(d) = dump.as_mut() {
+                d.push(dump::to_s16(l));
+                d.push(dump::to_s16(r));
+            }
+            let (l, r) = (l * gain, r * gain);
             if channels == 1 {
                 frame[0] = (l + r) * 0.5;
             } else {
@@ -327,11 +383,25 @@ pub(crate) fn render(shared: &Shared, ring: &Mutex<Ring>, out: &mut [f32], chann
             silent += 1;
         }
     }
-    if consumed > 0 {
-        shared.dev_frames.fetch_add(consumed, Relaxed);
+    // Still under the ring lock, so a concurrent Play/Stop (which resets the
+    // position under the same lock) can't interleave with this update.
+    if let Some(t) = switched {
+        *shared.lock_pos() = Pos {
+            track_index: t,
+            base_frames: 0,
+            dev_frames: consumed,
+        };
+    } else if consumed > 0 {
+        shared.lock_pos().dev_frames += consumed;
     }
-    if silent > 0 {
+    drop(ring);
+    if silent > 0 && !shared.src_done.load(Relaxed) {
         shared.underrun.fetch_add(silent, Relaxed);
+    }
+    if let (Some(tx), Some(d)) = (shared.dump.as_ref(), dump) {
+        if !d.is_empty() {
+            tx.send(d, shared.underrun.load(Relaxed));
+        }
     }
 }
 
@@ -394,6 +464,13 @@ pub(crate) type SourceFactory =
 
 /// The engine loop's state. `handle()` applies one command, `step()` does one
 /// fill pass; the thread in `run_engine()` only feeds them.
+///
+/// Boundaries: a source never returns frames of two segments in one read, so
+/// the part of a run before a boundary and the part after it always go
+/// through the resampler as separate blocks, and the marker lands at the
+/// exact output frame where the new track starts. Nothing is cleared, primed
+/// or reset at a boundary (the resampler keeps its state, so the join is
+/// continuous); only `Play` and `Stop` do that.
 pub(crate) struct Engine {
     shared: Arc<Shared>,
     ring: Arc<Mutex<Ring>>,
@@ -403,13 +480,15 @@ pub(crate) struct Engine {
     ring_cap: usize,
     prime_cap: usize,
     src: Option<Box<dyn source::AudioSource>>,
+    /// The source delivers nothing more for this run (its end, a stop at a
+    /// boundary, or a cut); the ring drains into `TrackEnded`.
     eof: bool,
+    /// A run is in progress and owes the app a `TrackEnded`.
+    active: bool,
     rs: Resampler,
     src_buf: Vec<f32>,
     out_buf: Vec<f32>,
     /// Last `Cmd::Continue` value (sequential playback through boundaries).
-    // Read by the boundary handling of G4/G7.
-    #[allow(dead_code)]
     continue_run: bool,
 }
 
@@ -434,6 +513,7 @@ impl Engine {
             prime_cap,
             src: None,
             eof: false,
+            active: false,
             rs: Resampler::new(SRC_RATE, dev_rate),
             src_buf: vec![0f32; 8192],
             out_buf: Vec::with_capacity(16384),
@@ -441,40 +521,70 @@ impl Engine {
         }
     }
 
+    fn lock_ring(&self) -> std::sync::MutexGuard<'_, Ring> {
+        self.ring.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The source is finished for this run: drop it and let the ring drain.
+    fn end_reading(&mut self) {
+        self.eof = true;
+        self.src = None;
+        self.shared.src_done.store(true, Relaxed);
+    }
+
     /// Apply one command. `Cmd::Shutdown` is the caller's business (ignored).
     pub(crate) fn handle(&mut self, cmd: Cmd) {
-        let shared = &self.shared;
         match cmd {
             Cmd::Play { spec, start_frame } => match (self.factory)(&spec, start_frame) {
                 Ok(s) => {
                     self.src = Some(s);
                     self.eof = false;
+                    self.active = true;
                     self.rs.reset();
-                    self.ring.lock().unwrap().clear();
-                    shared.base_frames.store(start_frame, Relaxed);
-                    shared.dev_frames.store(0, Relaxed);
-                    shared.track_index.store(spec.first_track_index(), Relaxed);
+                    let shared = &self.shared;
+                    let mut ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+                    ring.clear();
+                    *shared.lock_pos() = Pos {
+                        track_index: spec.first_track_index(),
+                        base_frames: start_frame,
+                        dev_frames: 0,
+                    };
                     shared.primed.store(false, Relaxed);
+                    shared.src_done.store(false, Relaxed);
                     shared.set_state(State::Playing);
                 }
                 Err(e) => {
                     self.src = None;
-                    shared.set_state(State::Stopped);
+                    self.active = false;
+                    self.shared.set_state(State::Stopped);
                     let _ = self.etx.send(PlayerEvent::Error(format!("{e:#}")));
                 }
             },
-            Cmd::TogglePause => match shared.state() {
-                State::Playing => shared.set_state(State::Paused),
-                State::Paused => shared.set_state(State::Playing),
+            Cmd::TogglePause => match self.shared.state() {
+                State::Playing => self.shared.set_state(State::Paused),
+                State::Paused => self.shared.set_state(State::Playing),
                 State::Stopped => {}
             },
-            Cmd::Continue(on) => self.continue_run = on,
+            Cmd::Continue(on) => {
+                self.continue_run = on;
+                // G7: the engine may already have read past a boundary. Cut
+                // the ring there and drop the rest of the run, so the run
+                // ends where sequential playback stopped being wanted.
+                if !on && self.active && self.lock_ring().cut_at_first_marker() {
+                    self.end_reading();
+                }
+            }
             Cmd::Stop => {
                 self.src = None;
                 self.eof = false;
-                self.ring.lock().unwrap().clear();
-                shared.base_frames.store(0, Relaxed);
-                shared.dev_frames.store(0, Relaxed);
+                self.active = false;
+                let shared = &self.shared;
+                let mut ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+                ring.clear();
+                let mut pos = shared.lock_pos();
+                pos.base_frames = 0;
+                pos.dev_frames = 0;
+                drop(pos);
                 shared.set_state(State::Stopped);
             }
             Cmd::Shutdown => {}
@@ -486,19 +596,19 @@ impl Engine {
     /// delivering and the ring isn't full yet ("hungry": poll for commands
     /// without waiting so the fill continues at drive speed).
     pub(crate) fn step(&mut self) -> bool {
-        let shared = &self.shared;
         let mut hungry = false;
-        if shared.state() != State::Playing {
+        if self.shared.state() != State::Playing {
             return false;
         }
-        if let Some(s) = self.src.as_mut().filter(|_| !self.eof) {
+        if self.src.is_some() && !self.eof {
             let mut room = false;
             let mut got = false;
             for _ in 0..FILL_BATCH {
-                room = self.ring.lock().unwrap().samples.len() < self.ring_cap;
+                room = self.lock_ring().samples.len() < self.ring_cap;
                 if !room {
                     break;
                 }
+                let Some(s) = self.src.as_mut() else { break };
                 match s.read_frames(&mut self.src_buf) {
                     Ok(source::Read::Data(0)) => break,
                     Ok(source::Read::Data(frames)) => {
@@ -506,35 +616,48 @@ impl Engine {
                         self.out_buf.clear();
                         self.rs
                             .process(&self.src_buf[..frames * 2], &mut self.out_buf);
-                        self.ring
-                            .lock()
-                            .unwrap()
+                        self.lock_ring()
                             .samples
                             .extend(self.out_buf.iter().copied());
                     }
-                    // Skeleton (pre-G4): a boundary ends the run like Eof did
-                    // before; G4 turns it into a marker.
-                    Ok(source::Read::Boundary { .. }) | Ok(source::Read::Eof) => {
-                        self.eof = true;
+                    Ok(source::Read::Boundary { track_index }) => {
+                        got = true;
+                        if self.continue_run {
+                            // Everything before the boundary is already in
+                            // the ring (whole reads, resampled block by
+                            // block), so the new track starts at the tail.
+                            let mut ring = self.lock_ring();
+                            let at = ring.tail();
+                            ring.markers.push_back(Marker { at, track_index });
+                        } else {
+                            // Not sequential: end the run here, the old way.
+                            self.end_reading();
+                            break;
+                        }
+                    }
+                    Ok(source::Read::Eof) => {
+                        self.end_reading();
                         break;
                     }
                     Err(e) => {
                         self.src = None;
-                        shared.set_state(State::Stopped);
+                        self.active = false;
+                        self.shared.set_state(State::Stopped);
                         let _ = self.etx.send(PlayerEvent::Error(format!("{e:#}")));
                         break;
                     }
                 }
             }
             hungry = got && room && !self.eof && self.src.is_some();
-            if !shared.primed.load(Relaxed)
-                && (self.eof || self.ring.lock().unwrap().samples.len() >= self.prime_cap)
-            {
-                shared.primed.store(true, Relaxed);
-            }
         }
-        if self.eof && self.src.is_some() && self.ring.lock().unwrap().samples.is_empty() {
-            self.src = None;
+        if self.active
+            && !self.shared.primed.load(Relaxed)
+            && (self.eof || self.lock_ring().samples.len() >= self.prime_cap)
+        {
+            self.shared.primed.store(true, Relaxed);
+        }
+        if self.active && self.eof && self.lock_ring().samples.is_empty() {
+            self.active = false;
             self.eof = false;
             let _ = self.etx.send(PlayerEvent::TrackEnded);
         }
@@ -675,13 +798,17 @@ mod tests {
     }
 
     fn harness(chunk: usize) -> Harness {
+        harness_at(chunk, SRC_RATE)
+    }
+
+    fn harness_at(chunk: usize, dev_rate: u32) -> Harness {
         let shared = Arc::new(Shared::new(100));
         let ring = Arc::new(Mutex::new(Ring::default()));
         let (etx, events) = channel();
         let engine = Engine::new(
             shared.clone(),
             ring.clone(),
-            SRC_RATE,
+            dev_rate,
             etx,
             frame_factory(chunk),
         );
@@ -713,7 +840,8 @@ mod tests {
             if out.len() >= want {
                 break;
             }
-            h.engine.step();
+            // Like run_engine(): keep filling while the engine is hungry.
+            while h.engine.step() {}
             while let Ok(ev) = h.events.try_recv() {
                 if let PlayerEvent::TrackEnded = ev {
                     let next = h.shared.snapshot().track_index + 1;
@@ -798,7 +926,6 @@ mod tests {
     /// exactly one continuous read of the same range: same samples, same
     /// count, zero underrun frames.
     #[test]
-    #[ignore = "gapless: enabled in integration"]
     fn gapless_run_matches_continuous_read() {
         let total: u64 = DISC.iter().sum();
         for chunk in [4096usize, 588, 1000, 13] {
@@ -817,6 +944,235 @@ mod tests {
             assert_eq!(snap.track_index, DISC.len() - 1, "chunk {chunk}: track");
             assert_eq!(snap.pos_frames, DISC[DISC.len() - 1], "chunk {chunk}: pos");
         }
+    }
+
+    // -- G4/G5/G7/G10 engine tests ------------------------------------------
+
+    /// Render `n` frames in one block; returns the left channel.
+    fn render_n(h: &Harness, n: usize) -> Vec<f32> {
+        let mut buf = vec![0f32; n * 2];
+        render(&h.shared, &h.ring, &mut buf, 2);
+        buf.as_chunks::<2>().0.iter().map(|f| f[0]).collect()
+    }
+
+    /// Fill until the ring is full (or the source has ended).
+    fn fill(h: &mut Harness) {
+        for _ in 0..10_000 {
+            if !h.engine.step() {
+                break;
+            }
+        }
+    }
+
+    /// Start a run with the given sequential switch and fill the ring.
+    fn start(h: &mut Harness, cont: bool, first: usize, start_frame: u64) {
+        h.engine.handle(Cmd::Continue(cont));
+        h.engine.handle(Cmd::Play {
+            spec: run_spec(first),
+            start_frame,
+        });
+        fill(h);
+        assert!(h.shared.primed.load(Relaxed));
+    }
+
+    /// Step and render `block`-frame blocks until `TrackEnded`; returns the
+    /// output (including the silence of the block the ring drained in).
+    fn run_until_ended(h: &mut Harness, block: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for _ in 0..100_000 {
+            h.engine.step();
+            if let Ok(ev) = h.events.try_recv() {
+                assert!(matches!(ev, PlayerEvent::TrackEnded), "{ev:?}");
+                return out;
+            }
+            if h.shared.primed.load(Relaxed) {
+                out.extend(render_n(h, block));
+            }
+        }
+        panic!("no TrackEnded");
+    }
+
+    fn ramp(from: u64, to: u64) -> Vec<f32> {
+        (from..to).map(|f| f as f32).collect()
+    }
+
+    fn snap(h: &Harness) -> (usize, u64) {
+        let s = h.shared.snapshot();
+        (s.track_index, s.pos_frames)
+    }
+
+    #[test]
+    fn continue_off_stops_at_the_boundary() {
+        // Default (Continue never sent) is off: the run ends at the first
+        // boundary the old way, no marker, no samples of track 1.
+        let mut h = harness(1000);
+        h.engine.handle(Cmd::Play {
+            spec: run_spec(0),
+            start_frame: 0,
+        });
+        let out = run_until_ended(&mut h, 4096);
+        assert!(out.len() >= DISC[0] as usize);
+        assert!(out[..DISC[0] as usize] == ramp(0, DISC[0])[..]);
+        assert!(out[DISC[0] as usize..].iter().all(|&s| s == 0.0));
+        assert_eq!(snap(&h), (0, DISC[0]));
+        // Silence after the run ended is not an underrun.
+        render_n(&h, 4096);
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn markers_wait_for_short_tracks_and_snapshot_is_frame_exact() {
+        // Tracks 1 and 2 are shorter than the buffer: several markers wait at
+        // once. Rendering one frame at a time, the snapshot always names the
+        // track of the frame just handed out and its position in it.
+        let mut h = harness(13);
+        start(&mut h, true, 0, 0);
+        let waiting: Vec<usize> = {
+            let ring = h.ring.lock().unwrap();
+            ring.markers.iter().map(|m| m.track_index).collect()
+        };
+        assert_eq!(waiting, vec![1, 2, 3, 4]);
+        let track_of = |v: u64| (0..DISC.len()).rev().find(|&i| disc_start(i) <= v).unwrap();
+        for f in 0..100_000u64 {
+            h.engine.step();
+            let v = render_n(&h, 1)[0];
+            assert_eq!(v, f as f32);
+            let t = track_of(f);
+            assert_eq!(snap(&h), (t, f - disc_start(t) + 1), "frame {f}");
+        }
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn continue_off_cuts_the_buffered_continuation_at_the_marker() {
+        // G7: shuffle switched on while the next tracks are already in the
+        // ring: the ring is cut at the first marker and the run ends there.
+        let mut h = harness(1000);
+        start(&mut h, true, 0, 0);
+        assert!(!h.ring.lock().unwrap().markers.is_empty());
+        let mut out = render_n(&h, 10_000);
+        h.engine.handle(Cmd::Continue(false));
+        {
+            let ring = h.ring.lock().unwrap();
+            assert!(ring.markers.is_empty());
+            assert_eq!(ring.samples.len(), (DISC[0] as usize - 10_000) * 2);
+        }
+        assert!(h.engine.src.is_none(), "source not dropped");
+        out.extend(run_until_ended(&mut h, 333));
+        assert!(out[..DISC[0] as usize] == ramp(0, DISC[0])[..]);
+        assert!(out[DISC[0] as usize..].iter().all(|&s| s == 0.0));
+        assert_eq!(snap(&h), (0, DISC[0]));
+        render_n(&h, 4096);
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn continue_off_after_the_marker_was_played_stops_at_the_next_one() {
+        let mut h = harness(1000);
+        start(&mut h, true, 0, 0);
+        let mut out = render_n(&h, DISC[0] as usize + 10);
+        assert_eq!(snap(&h), (1, 10));
+        h.engine.handle(Cmd::Continue(false));
+        // Track 1 plays to its end; the cut is at the marker of track 2.
+        out.extend(run_until_ended(&mut h, 512));
+        let end = disc_start(2) as usize;
+        assert!(out[..end] == ramp(0, end as u64)[..]);
+        assert!(out[end..].iter().all(|&s| s == 0.0));
+        assert_eq!(snap(&h), (1, DISC[1]));
+    }
+
+    #[test]
+    fn pause_across_a_boundary() {
+        let mut h = harness(588);
+        start(&mut h, true, 0, 0);
+        let mut out = render_n(&h, DISC[0] as usize - 5);
+        assert_eq!(snap(&h), (0, DISC[0] - 5));
+        h.engine.handle(Cmd::TogglePause);
+        assert!(!h.engine.step());
+        for _ in 0..3 {
+            assert!(render_n(&h, 512).iter().all(|&s| s == 0.0));
+        }
+        assert_eq!(snap(&h), (0, DISC[0] - 5));
+        assert_eq!(h.shared.snapshot().state, State::Paused);
+        h.engine.handle(Cmd::TogglePause);
+        out.extend(render_n(&h, 9));
+        assert!(out == ramp(0, DISC[0] + 4));
+        assert_eq!(snap(&h), (1, 4));
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn play_and_stop_are_immediate() {
+        // Seek or manual skip: a new Play drops the buffered audio and its
+        // markers at once and switches the position right away.
+        let mut h = harness(1000);
+        start(&mut h, true, 0, 0);
+        render_n(&h, 5000);
+        h.engine.handle(Cmd::Play {
+            spec: run_spec(3),
+            start_frame: 500,
+        });
+        {
+            let ring = h.ring.lock().unwrap();
+            assert!(ring.samples.is_empty() && ring.markers.is_empty());
+        }
+        assert_eq!(snap(&h), (3, 500));
+        assert!(!h.shared.primed.load(Relaxed));
+        fill(&mut h);
+        let out = render_n(&h, 100);
+        assert!(out == ramp(disc_start(3) + 500, disc_start(3) + 600));
+        assert_eq!(snap(&h), (3, 600));
+
+        h.engine.handle(Cmd::Stop);
+        assert_eq!(h.shared.state(), State::Stopped);
+        assert!(h.ring.lock().unwrap().samples.is_empty());
+        assert_eq!(snap(&h), (3, 0));
+        assert!(render_n(&h, 64).iter().all(|&s| s == 0.0));
+        assert_eq!(h.shared.underrun_frames(), 0);
+    }
+
+    #[test]
+    fn resampled_boundary_marker_sits_at_the_exact_output_frame() {
+        // 48 kHz output: the marker lands where the resampled first segment
+        // ends, and the join stays continuous (no resampler reset).
+        let mut h = harness_at(1000, 48_000);
+        start(&mut h, true, 0, 0);
+        let mut rs = Resampler::new(SRC_RATE, 48_000);
+        let mut seg0 = Vec::new();
+        let input: Vec<f32> = (0..DISC[0]).flat_map(|f| [f as f32; 2]).collect();
+        rs.process(&input, &mut seg0);
+        let n0 = seg0.len() / 2;
+        assert_eq!(h.ring.lock().unwrap().markers[0].at, n0 as u64);
+        let mut out = render_n(&h, n0);
+        assert_eq!(h.shared.snapshot().track_index, 0);
+        out.extend(render_n(&h, 1));
+        assert_eq!(snap(&h), (1, 0));
+        out.extend(render_n(&h, 100));
+        let step = SRC_RATE as f32 / 48_000.0;
+        for w in out[n0 - 100..].windows(2) {
+            let d = w[1] - w[0];
+            assert!(
+                (d - step).abs() < 0.02,
+                "discontinuity: {} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn underrun_counts_silence_while_the_source_still_delivers() {
+        let mut h = harness(1000);
+        h.engine.handle(Cmd::Play {
+            spec: run_spec(0),
+            start_frame: 0,
+        });
+        while !h.shared.primed.load(Relaxed) {
+            h.engine.step();
+        }
+        let buffered = h.ring.lock().unwrap().samples.len() / 2;
+        render_n(&h, buffered + 2000);
+        assert_eq!(h.shared.underrun_frames(), 2000);
     }
 
     #[test]
