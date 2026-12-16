@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,19 +28,83 @@ pub struct DiscMeta {
     pub source: String,
 }
 
-#[derive(Debug)]
-pub enum MetaEvent {
-    Loaded(DiscMeta),
-    Failed(String),
+/// Why a lookup produced no metadata. The distinction drives the retry policy:
+/// only `Transport` is retried automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // skeleton: remove once the parallel parts use it
+pub enum LookupError {
+    /// The services answered but none knows this disc. Not retried automatically.
+    NotFound(String),
+    /// The network or a service failed (timeout, DNS, 5xx, bad body). Retried.
+    Transport(String),
 }
 
-pub fn spawn_lookup(disc: DiscInfo, tx: Sender<MetaEvent>) {
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LookupError::NotFound(m) | LookupError::Transport(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
+
+/// Answer of a background lookup. Every event names the disc it was asked for
+/// so a slow answer for a previous disc can be dropped by the receiver.
+#[derive(Debug)]
+#[allow(dead_code)] // skeleton: remove once the parallel parts use it
+pub enum MetaEvent {
+    Loaded { disc_id: String, meta: DiscMeta },
+    Failed { disc_id: String, error: LookupError },
+}
+
+#[allow(dead_code)] // skeleton: remove once the parallel parts use it
+impl MetaEvent {
+    pub fn disc_id(&self) -> &str {
+        match self {
+            MetaEvent::Loaded { disc_id, .. } | MetaEvent::Failed { disc_id, .. } => disc_id,
+        }
+    }
+}
+
+/// Lookup state of the current disc, kept in `App`. Only meaningful while a
+/// disc is present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // skeleton: remove once the parallel parts use it
+pub enum MetaState {
+    /// A lookup is in flight.
+    Looking,
+    /// The last lookup failed with a transport error; the next automatic try
+    /// is due at `next_at`. `attempt` counts the failed tries so far (1-based).
+    Retrying { attempt: u32, next_at: Instant },
+    /// Both services answered and none knows the disc. No automatic retry.
+    NotFound,
+    /// Metadata is applied (also the state in demo mode).
+    Loaded,
+}
+
+/// Delay before the next automatic try after `attempt` failed tries
+/// (1-based): 3 s, 10 s, 30 s, then 60 s for every later attempt.
+#[allow(dead_code)] // skeleton: remove once the parallel parts use it
+pub fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(match attempt {
+        0 | 1 => 3,
+        2 => 10,
+        3 => 30,
+        _ => 60,
+    })
+}
+
+/// Start a lookup on its own thread. `skip_cache` ignores a cached answer
+/// (the `m` key) but a fresh result is still written back to the cache.
+pub fn spawn_lookup(disc: DiscInfo, tx: Sender<MetaEvent>, skip_cache: bool) {
     std::thread::Builder::new()
         .name("meta".into())
         .spawn(move || {
-            let msg = match lookup(&disc) {
-                Ok(m) => MetaEvent::Loaded(m),
-                Err(e) => MetaEvent::Failed(format!("{e:#}")),
+            let disc_id = disc.disc_id.clone();
+            let msg = match lookup(&disc, skip_cache) {
+                Ok(meta) => MetaEvent::Loaded { disc_id, meta },
+                Err(error) => MetaEvent::Failed { disc_id, error },
             };
             let _ = tx.send(msg);
         })
@@ -65,17 +129,24 @@ fn cache_path(disc_id: &str) -> Option<PathBuf> {
     )
 }
 
-fn lookup(disc: &DiscInfo) -> Result<DiscMeta> {
-    if let Some(p) = cache_path(&disc.disc_id) {
-        if let Ok(src) = std::fs::read_to_string(&p) {
-            if let Ok(m) = serde_json::from_str::<DiscMeta>(&src) {
-                return Ok(m);
+/// Cache first (unless `skip_cache`), then MusicBrainz, then gnudb.
+///
+/// STUB (skeleton step): every failure is reported as `Transport` for now; the
+/// meta.rs part classifies errors (F6) and implements the F10 cache rule.
+pub fn lookup(disc: &DiscInfo, skip_cache: bool) -> Result<DiscMeta, LookupError> {
+    if !skip_cache {
+        if let Some(p) = cache_path(&disc.disc_id) {
+            if let Ok(src) = std::fs::read_to_string(&p) {
+                if let Ok(m) = serde_json::from_str::<DiscMeta>(&src) {
+                    return Ok(m);
+                }
             }
         }
     }
 
     let meta = musicbrainz(disc)
-        .or_else(|e1| gnudb(disc).map_err(|e2| anyhow!("musicbrainz: {e1:#}; gnudb: {e2:#}")))?;
+        .or_else(|e1| gnudb(disc).map_err(|e2| anyhow!("musicbrainz: {e1:#}; gnudb: {e2:#}")))
+        .map_err(|e| LookupError::Transport(format!("{e:#}")))?;
 
     if let Some(p) = cache_path(&disc.disc_id) {
         if let Some(dir) = p.parent() {

@@ -15,7 +15,7 @@ use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
 use crate::config::Config;
 use crate::demo::{self, DemoBackend};
-use crate::meta::{self, DiscMeta, MetaEvent};
+use crate::meta::{self, DiscMeta, MetaEvent, MetaState};
 use crate::mpris::{self, MprisCmd, NowPlaying};
 use crate::player::{Cmd, Paranoia, PlaySpec, Player, State, SRC_RATE};
 use crate::resume::ResumeStore;
@@ -74,6 +74,8 @@ pub struct App {
     pub drive_state: DriveState,
     pub disc: Option<DiscInfo>,
     pub meta: Option<DiscMeta>,
+    /// Lookup state of the current disc (meaningful only while `disc` is Some).
+    pub meta_state: MetaState,
     meta_tx: Sender<MetaEvent>,
     meta_rx: Receiver<MetaEvent>,
     pub player: Player,
@@ -136,6 +138,7 @@ impl App {
             drive_state: DriveState::NoDisc,
             disc: None,
             meta: None,
+            meta_state: MetaState::Looking,
             meta_tx,
             meta_rx,
             player,
@@ -351,8 +354,9 @@ impl App {
         ));
         if self.demo {
             self.meta = Some(demo::metadata());
+            self.meta_state = MetaState::Loaded;
         } else {
-            meta::spawn_lookup(disc.clone(), self.meta_tx.clone());
+            self.start_lookup(&disc, false);
         }
         self.pending_resume = self
             .resume
@@ -369,6 +373,18 @@ impl App {
         self.disc = Some(disc);
         self.rebuild_order();
     }
+
+    /// Start a background lookup for `disc` and enter `MetaState::Looking`.
+    /// `skip_cache` is true for a manual retry (the `m` key).
+    /// STUB: the app.rs part adds the `m` key, the retry timer and the F7 filter.
+    fn start_lookup(&mut self, disc: &DiscInfo, skip_cache: bool) {
+        self.meta_state = MetaState::Looking;
+        meta::spawn_lookup(disc.clone(), self.meta_tx.clone(), skip_cache);
+    }
+
+    /// Hook called whenever metadata has just been applied to `self.meta`
+    /// (F8). Lyrics (L4) and cover (C7) requests will be added here later.
+    fn on_meta_applied(&mut self) {}
 
     fn on_disc_gone(&mut self) {
         self.player.send(Cmd::Stop);
@@ -390,11 +406,13 @@ impl App {
         }
         while let Ok(ev) = self.meta_rx.try_recv() {
             match ev {
-                MetaEvent::Loaded(m) => {
+                MetaEvent::Loaded { meta: m, .. } => {
                     self.set_status(format!("{} — {}  [{}]", m.artist, m.album, m.source));
                     self.meta = Some(m);
+                    self.meta_state = MetaState::Loaded;
+                    self.on_meta_applied();
                 }
-                MetaEvent::Failed(e) => self.set_status(format!("no metadata: {e}")),
+                MetaEvent::Failed { error, .. } => self.set_status(format!("no metadata: {error}")),
             }
         }
         while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
