@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod cd;
 mod config;
+mod cover;
 mod demo;
 mod meta;
 mod mpris;

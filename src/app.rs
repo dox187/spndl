@@ -597,6 +597,7 @@ impl App {
                     track_number: Some(self.track_number(i) as u32),
                     shuffle: self.shuffle,
                     loop_status: self.repeat.mpris_label().to_string(),
+                    art_url: None,
                 }
             }
             None => NowPlaying {

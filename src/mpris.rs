@@ -54,6 +54,8 @@ pub struct NowPlaying {
     pub track_number: Option<u32>,
     pub shuffle: bool,
     pub loop_status: String,
+    /// `file://` URL of the cover in the cache, sent as `mpris:artUrl`.
+    pub art_url: Option<String>,
 }
 
 fn us_to_frames(us: i64) -> i64 {

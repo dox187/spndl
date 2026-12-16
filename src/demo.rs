@@ -196,6 +196,18 @@ pub fn metadata() -> DiscMeta {
     }
 }
 
+/// Side of the demo cover in pixels.
+// Callers land in step C7 (wiring); drop these allows once they do.
+#[allow(dead_code)]
+pub const COVER_SIZE: u32 = 512;
+
+/// The demo disc's cover, drawn in code (gradient sky, striped sun, grid),
+/// so every renderer has a picture without network.
+#[allow(dead_code)]
+pub fn cover() -> image::RgbImage {
+    image::RgbImage::new(COVER_SIZE, COVER_SIZE)
+}
+
 /// Fake data discs so the rip panel is demoable too (cycle with `D`).
 const DEMO_DATA: &[(DataKind, &str, u64)] = &[
     (DataKind::DataCd, "STARFALL_ARCADE", 681_574_400),
