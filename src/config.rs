@@ -116,8 +116,6 @@ impl Default for Config {
 ///
 /// `device` is deliberately absent: it can come from `-d` on the command line
 /// and is never written.
-// Skeleton: remove once app.rs uses it (config-save app part).
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub theme: String,
@@ -169,8 +167,6 @@ impl Config {
 
     /// The saved-settings view of this config, as read from the file
     /// (theme and visualizer unresolved, volume clamped to 100).
-    // Skeleton: remove once app.rs calls it (config-save app part).
-    #[allow(dead_code)]
     pub fn settings(&self) -> Settings {
         Settings {
             theme: self.theme.clone(),
@@ -184,7 +180,6 @@ impl Config {
     /// F1: if `path` does not exist, create it (and its parent directory)
     /// with every key at its default and a one-line comment per key.
     /// An existing file is never touched. Returns `Ok(true)` if it was created.
-    #[allow(dead_code)] // Skeleton: remove once app.rs calls it.
     pub fn ensure_file(path: &Path) -> Result<bool> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -211,7 +206,6 @@ impl Config {
     /// not parse is left untouched and an error is returned. A missing file
     /// is created holding just the changed keys. Returns `Ok(true)` if the
     /// file was written, `Ok(false)` if `prev == now` (nothing written).
-    #[allow(dead_code)] // Skeleton: remove once app.rs calls it.
     pub fn save_changes(path: &Path, prev: &Settings, now: &Settings) -> Result<bool> {
         if prev == now {
             return Ok(false);
@@ -226,9 +220,9 @@ impl Config {
         };
         let mut doc: DocumentMut = src
             .parse()
-            .with_context(|| format!("{} does not parse", path.display()))?;
+            .with_context(|| format!("does not parse: {}", path.display()))?;
         toml::from_str::<Config>(&src)
-            .with_context(|| format!("{} is not a valid config", path.display()))?;
+            .with_context(|| format!("not a valid config: {}", path.display()))?;
 
         if prev.theme != now.theme {
             set_key(&mut doc, "theme", now.theme.as_str());

@@ -105,7 +105,16 @@ cargo test                # TOC math, MusicBrainz disc-ID spec vector, etc.
 
 ## Config
 
-`~/.config/spndl/config.toml` — every field optional:
+`~/.config/spndl/config.toml` (`$XDG_CONFIG_HOME/spndl/config.toml`). spndl
+creates it at first start with every key at its default and a comment per
+key, and never replaces an existing file. From then on it follows the
+interface: theme (`t`), volume (`+` / `-`, also via MPRIS), visualizer (`v`),
+shuffle (`s`) and repeat (`r`) are written back once a second when they change,
+and on quit. Only the changed keys are touched; your comments, key order and
+any keys spndl does not know are kept, and the file is read again before each
+write, so edits made while spndl runs survive. A file that does not parse is
+never overwritten; the status line says so instead. `-d` on the command line is
+a one-off and is never saved. Every field is optional:
 
 ```toml
 device = "/dev/sr0"
@@ -115,6 +124,8 @@ visualizer = "spectrum" # spectrum | vu | scope | discman
 mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
 rip_dir = "~/Discs"     # where rips land
 paranoia = "off"        # playback read checking: off | overlap | full
+shuffle = false         # s
+repeat = "off"          # r: off | track | disc
 ```
 
 `paranoia` only affects playback; rips always use full paranoia. With

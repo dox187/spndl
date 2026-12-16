@@ -1006,6 +1006,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What `current_settings` writes must select the same theme and
+    /// visualizer again on the next start.
+    #[test]
+    fn saved_theme_and_visualizer_round_trip() {
+        let themes = theme::builtins();
+        for (i, t) in themes.iter().enumerate() {
+            assert_eq!(theme::find_theme(&themes, &t.name), Some(i), "{}", t.name);
+        }
+        for kind in [
+            VizKind::Spectrum,
+            VizKind::Vu,
+            VizKind::Scope,
+            VizKind::Discman,
+        ] {
+            assert_eq!(VizKind::from_name(kind.name()), Some(kind));
+        }
+    }
+
     #[test]
     fn sync_is_quiet_when_unchanged() {
         let dir = temp_dir("quiet");
