@@ -10,11 +10,10 @@
 //! [`Picture`]. Nothing here runs unless the caller asks: the app does not
 //! call [`spawn_fetch`] while `cover = false`.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use image::RgbImage;
 
@@ -29,8 +28,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_SIDE: u32 = 600;
 /// A "no cover" marker is trusted for this long.
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-/// Minimum spacing of requests to musicbrainz.org.
-pub const MUSICBRAINZ_INTERVAL: Duration = Duration::from_secs(1);
 
 pub const CAA_BASE: &str = "https://coverartarchive.org";
 pub const MB_BASE: &str = "https://musicbrainz.org/ws/2";
@@ -116,69 +113,17 @@ pub trait Fetcher {
     fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, NetError>;
 }
 
-/// The real fetcher: ureq with [`TIMEOUT`] and the shared User-Agent.
-/// Requests to musicbrainz.org (the JSON ones) are spaced by
-/// [`MUSICBRAINZ_INTERVAL`] process-wide.
+/// The real fetcher: [`crate::net`] with [`TIMEOUT`]. Requests to
+/// musicbrainz.org are spaced process-wide by [`crate::net`] itself.
 pub struct HttpFetcher;
-
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(TIMEOUT)
-            .user_agent(crate::net::USER_AGENT)
-            .build()
-    })
-}
-
-/// When the last MusicBrainz request started.
-static MB_LAST: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Sleep until at least [`MUSICBRAINZ_INTERVAL`] has passed since the previous
-/// MusicBrainz request, then record this one. The lock is held while sleeping,
-/// so concurrent callers queue up behind each other.
-fn musicbrainz_throttle() {
-    let mut last = MB_LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = *last {
-        let wait = MUSICBRAINZ_INTERVAL.saturating_sub(prev.elapsed());
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
-    }
-    *last = Some(Instant::now());
-}
-
-/// Read at most `max_bytes`; one byte more is an error, never a truncated
-/// success.
-fn read_limited(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, NetError> {
-    let mut buf = Vec::new();
-    reader
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| NetError::Body(e.to_string()))?;
-    if buf.len() > max_bytes {
-        return Err(NetError::Body(format!("larger than {max_bytes} bytes")));
-    }
-    Ok(buf)
-}
 
 impl Fetcher for HttpFetcher {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, NetError> {
-        let resp = agent().get(url).call()?;
-        read_limited(resp.into_reader(), max_bytes)
+        crate::net::get_bytes(url, max_bytes, TIMEOUT)
     }
 
     fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, NetError> {
-        if url.starts_with(MB_BASE) {
-            musicbrainz_throttle();
-        }
-        let mut req = agent().get(url);
-        for (k, v) in query {
-            req = req.query(k, v);
-        }
-        req.call()?
-            .into_json()
-            .map_err(|e| NetError::Body(e.to_string()))
+        crate::net::get_json_timeout(url, query, TIMEOUT)
     }
 }
 
@@ -857,15 +802,6 @@ mod tests {
         let small = decode(&png(100, 50, [10, 20, 30])).unwrap();
         assert_eq!((small.width(), small.height()), (100, 50));
         assert!(decode(b"nope").is_err());
-    }
-
-    #[test]
-    fn read_limited_rejects_oversize_bodies() {
-        assert_eq!(read_limited(&b"abcd"[..], 4).unwrap(), b"abcd");
-        assert!(matches!(
-            read_limited(&b"abcde"[..], 4),
-            Err(NetError::Body(_))
-        ));
     }
 
     #[test]

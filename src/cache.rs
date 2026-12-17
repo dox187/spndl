@@ -4,11 +4,8 @@
 //! - lyrics: `lyrics/<disc_id>/<NN>.json` (NN = two-digit track number)
 //! - cover: `covers/<disc_id>.jpg`
 //!
-//! Every function has a `*_in(root, ..)` form taking the cache root, so tests
-//! use a temp dir and never touch the real cache.
-
-// Callers land in later phases (lyrics, cover); drop this allow once they do.
-#![allow(dead_code)]
+//! The path functions take the cache root (`*_in(root, ..)`); callers get it
+//! from [`root`], tests pass a temp dir and never touch the real cache.
 
 use std::path::{Path, PathBuf};
 
@@ -48,15 +45,6 @@ pub fn cover_path_in(root: &Path, disc_id: &str) -> PathBuf {
 
 pub fn disc_meta_path(disc_id: &str) -> Option<PathBuf> {
     Some(disc_meta_path_in(&root()?, disc_id))
-}
-
-/// `track_no` is the 1-based track number on the disc.
-pub fn lyrics_path(disc_id: &str, track_no: u32) -> Option<PathBuf> {
-    Some(lyrics_path_in(&root()?, disc_id, track_no))
-}
-
-pub fn cover_path(disc_id: &str) -> Option<PathBuf> {
-    Some(cover_path_in(&root()?, disc_id))
 }
 
 #[cfg(test)]

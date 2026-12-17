@@ -474,16 +474,28 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Full detection: the environment first, then (unless under tmux or
-/// without a terminal on stdin) the [`query_command`] round trip, read raw
-/// from stdin with `poll` and at most [`DETECT_TIMEOUT`] in total.
+/// Whether [`detect`] should send [`query_command`] at all. Only an
+/// allow-listed terminal (kitty, Ghostty) outside tmux can end up with
+/// `auto_kitty()`, and those answer promptly; any other terminal is left
+/// alone, so a slow answer arriving after [`DETECT_TIMEOUT`] can never reach
+/// crossterm's reader as stray key presses.
+pub fn should_query(env: &Detection) -> bool {
+    env.placeholders && !env.tmux
+}
+
+/// Full detection: the environment first, then (only when
+/// [`should_query`] allows it and stdin/stdout are terminals) the
+/// [`query_command`] round trip, read raw from stdin with `poll` and at most
+/// [`DETECT_TIMEOUT`] in total. The answer can only veto kitty: a terminal
+/// that claims to be kitty or Ghostty but answers DA1 without `OK` does not
+/// get kitty graphics.
 ///
 /// Call it after `ratatui::init()` (raw mode, so the answer is not echoed
 /// and arrives unbuffered) and before the event loop starts, or crossterm's
 /// reader would see the answer as key presses.
 pub fn detect() -> Detection {
     let env = detect_env(&|k| std::env::var(k).ok());
-    if env.tmux {
+    if !should_query(&env) {
         return env;
     }
     use std::io::IsTerminal;
@@ -1009,6 +1021,19 @@ mod tests {
         assert!(tmux.tmux && tmux.placeholders);
         assert!(!tmux.auto_kitty());
         assert!(!env(&[("TERM", "xterm-kitty"), ("KITTY_WINDOW_ID", "")]).tmux);
+    }
+
+    #[test]
+    fn only_allow_listed_terminals_outside_tmux_are_queried() {
+        assert!(should_query(&env(&[("TERM", "xterm-kitty")])));
+        assert!(should_query(&env(&[("TERM_PROGRAM", "ghostty")])));
+        assert!(!should_query(&env(&[("TERM", "xterm-256color")])));
+        assert!(!should_query(&env(&[("TERM", "foot")])));
+        assert!(!should_query(&env(&[
+            ("TERM", "tmux-256color"),
+            ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ("KITTY_WINDOW_ID", "1"),
+        ])));
     }
 
     #[test]
