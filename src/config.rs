@@ -119,7 +119,7 @@ pub struct Config {
     pub theme: String,
     /// Startup volume, 0-100.
     pub volume: u8,
-    /// Startup visualizer: "spectrum" | "vu" | "scope" | "disc".
+    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" | "coverdisc".
     pub visualizer: String,
     /// Serve the MPRIS D-Bus interface (media keys, playerctl).
     pub mpris: bool,
