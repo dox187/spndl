@@ -289,7 +289,7 @@ foreground and background set to the mean colours of the two parts (the
 least-squares choice, luma-weighted). The shades `░▒▓` are not used: in
 24-bit colour a uniform mix is just another solid colour. It needs a font
 and terminal that draw quadrants and eighths cleanly, so `auto` never picks
-it; choose it with `A` or `cover_renderer = "quarterblock"`. Sextants and
+it; choose it with `C` or `cover_renderer = "quarterblock"`. Sextants and
 octants (Symbols for Legacy Computing) could give finer detail later.
 Quarter block, half block, braille and ASCII render each 3° step once and
 reuse it. In kitty mode up to 60

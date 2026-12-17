@@ -827,7 +827,7 @@ const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
         "lyrics sync -/+ 0.25 s",
     ),
     ("PgUp/Dn", "scroll a page", "Home/End", "top / bottom"),
-    ("c", "cover static/spin/off", "A", "cover / disc renderer"),
+    ("c", "cover static/spin/off", "C", "cover / disc renderer"),
     ("Tab", "tracks / lyrics focus", "", ""),
 ];
 
