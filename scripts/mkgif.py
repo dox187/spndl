@@ -5,8 +5,11 @@ Self-contained replacement for the asciinema/agg pipeline: parses the SGR
 codes tmux hands back (truecolor + 256 + basic + bold) and rasterizes each
 cell with Pillow using a Nerd Font.
 """
+import glob
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -14,36 +17,109 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 
 SP = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.expanduser("~/spndl/target/release/spndl")
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(SP, "demo.gif")
+REPO = os.path.dirname(SP)  # repo (worktree) root: the parent of scripts/
+APP = os.path.join(REPO, "target", "release", "spndl")
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "assets", "demo.gif")
 COLS, ROWS = 100, 30
 SES = "spndlgif"
-FONT = "/usr/share/fonts/TTF/FantasqueSansMNerdFontMono-Regular.ttf"
-FONT_B = "/usr/share/fonts/TTF/FantasqueSansMNerdFontMono-Bold.ttf"
 SIZE = 15
+
+# The app runs in an XDG sandbox under target/ (git-ignored), never against the
+# real ~/.config, ~/.cache or ~/.local.
+SMOKE = os.path.join(REPO, "target", "smoke")
+XDG = {
+    "XDG_CONFIG_HOME": os.path.join(SMOKE, "config"),
+    "XDG_CACHE_HOME": os.path.join(SMOKE, "cache"),
+    "XDG_STATE_HOME": os.path.join(SMOKE, "state"),
+    "XDG_DATA_HOME": os.path.join(SMOKE, "data"),
+}
+SANDBOX_CONFIG = """\
+volume = 0
+lyrics = false
+cover = true
+cover_renderer = "auto"
+"""
+
+
+def find_font(names, patterns, label, required=True):
+    """First existing file: a known path, a glob over the font dirs, or fc-match."""
+    roots = ["/usr/share/fonts", "/usr/local/share/fonts",
+             os.path.expanduser("~/.local/share/fonts"),
+             os.path.expanduser("~/.fonts")]
+    for name in names:
+        if os.path.isfile(name):
+            return name
+        for root in roots:
+            hits = sorted(glob.glob(os.path.join(root, "**", name), recursive=True))
+            if hits:
+                return hits[0]
+    if shutil.which("fc-match"):
+        for pat in patterns:
+            r = subprocess.run(["fc-match", "-f", "%{file}", pat],
+                               capture_output=True, text=True)
+            path = r.stdout.strip()
+            # fc-match always answers; accept it only if it is the font asked for.
+            want = pat.split(":")[0].replace(" ", "").lower()
+            if path and os.path.isfile(path) and want in os.path.basename(path).lower().replace("-", ""):
+                return path
+    if not required:
+        return None
+    sys.exit(f"mkgif.py: no {label} font found (tried {', '.join(names)}); "
+             "install a Nerd Font mono (e.g. JetBrainsMono) or DejaVu Sans Mono")
+
+
+FONT = find_font(
+    ["JetBrainsMonoNerdFontMono-Regular.ttf",
+     "FantasqueSansMNerdFontMono-Regular.ttf",
+     "DejaVuSansMono.ttf"],
+    ["JetBrainsMono Nerd Font Mono:style=Regular", "DejaVu Sans Mono"],
+    "primary")
+FONT_B = find_font(
+    [os.path.basename(FONT).replace("Regular", "Bold"),
+     "DejaVuSansMono-Bold.ttf"],
+    [], "bold")
 CAP_DT = 0.13  # seconds between captures
 
 # (time offset, tmux key) — None = just keep capturing.
 TIMELINE = [
     (0.9, "Enter"),   # play track 1: spectrum
-    (5.0, "v"),       # VU meters
-    (7.3, "v"),       # oscilloscope
-    (9.6, "v"),       # discman
-    (13.0, "t"),      # amber crt
-    (14.8, "t"),      # vaporwave
-    (16.6, "v"),      # back to spectrum, vaporwave
-    (19.0, "D"),      # swap in the demo game disc
-    (21.2, "R"),      # rip panel
-    (22.6, "Enter"),  # simulated rip: platformer time
-    (32.8, "Escape"), # close the done panel
-    (33.4, "D"),      # dvd movie disc
-    (35.6, "R"),      # movie rip chooser
-    (38.6, None),     # hold, then end
+    (4.0, "v"),       # VU meters
+    (6.0, "v"),       # oscilloscope
+    (8.0, "v"),       # discman
+    (10.0, "l"),      # synced lyrics replace the track list
+    (15.0, "l"),      # back to the track list
+    (15.8, "a"),      # cover off ...
+    (17.0, "a"),      # ... and on again
+    (18.2, "v"),      # cover disc (braille; tmux has no kitty graphics)
+    (22.0, "A"),      # cover renderer: braille -> ascii
+    (25.0, "v"),      # back to spectrum (ascii cover)
+    (26.5, "t"),      # amber crt
+    (28.2, "t"),      # vaporwave
+    (30.0, "D"),      # swap in the demo game disc
+    (32.2, "R"),      # rip panel
+    (33.6, "Enter"),  # simulated rip: platformer time
+    (43.8, "Escape"), # close the done panel
+    (44.4, "D"),      # dvd movie disc
+    (46.6, "R"),      # movie rip chooser
+    (49.6, None),     # hold, then end
 ]
 
 
 def tmux(*args):
     subprocess.run(["tmux", *args], check=False)
+
+
+def prepare_sandbox():
+    """Fresh XDG dirs plus a config with the volume muted."""
+    if not os.path.isfile(APP):
+        sys.exit(f"mkgif.py: {APP} not found; run `cargo build --release` first")
+    shutil.rmtree(SMOKE, ignore_errors=True)
+    for path in XDG.values():
+        os.makedirs(path, exist_ok=True)
+    cfg_dir = os.path.join(XDG["XDG_CONFIG_HOME"], "spndl")
+    os.makedirs(cfg_dir, exist_ok=True)
+    with open(os.path.join(cfg_dir, "config.toml"), "w") as f:
+        f.write(SANDBOX_CONFIG)
 
 
 def capture():
@@ -55,20 +131,23 @@ def capture():
 
 
 def record():
+    prepare_sandbox()
     tmux("kill-session", "-t", SES)
-    env_home = os.path.join(SP, "fakehome")
+    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in XDG.items())
     tmux("new-session", "-d", "-s", SES, "-x", str(COLS), "-y", str(ROWS),
-         f"env HOME={env_home} {APP} --demo")
+         f"env {env} {shlex.quote(APP)} --demo")
     time.sleep(1.6)  # boot + first poll
     frames = []
-    t0 = time.monotonic()
-    for at, key in TIMELINE:
-        while time.monotonic() - t0 < at:
-            frames.append((time.monotonic() - t0, capture()))
-            time.sleep(CAP_DT)
-        if key:
-            tmux("send-keys", "-t", SES, key)
-    tmux("kill-session", "-t", SES)
+    try:
+        t0 = time.monotonic()
+        for at, key in TIMELINE:
+            while time.monotonic() - t0 < at:
+                frames.append((time.monotonic() - t0, capture()))
+                time.sleep(CAP_DT)
+            if key:
+                tmux("send-keys", "-t", SES, key)
+    finally:
+        tmux("kill-session", "-t", SES)
     return frames
 
 
@@ -175,12 +254,14 @@ ASC, DESC = fnt.getmetrics()
 CH = ASC + DESC
 W, H = round(COLS * CW), ROWS * CH
 
-# Per-glyph fallback: anything Fantasque lacks is drawn with a font that
+# Per-glyph fallback: anything the primary font lacks is drawn with a font that
 # actually has it (cmap-checked), scaled to the same cell.
-FALLBACKS = [
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-]
+FALLBACKS = [p for p in (
+    find_font(["DejaVuSansMono.ttf"], ["DejaVu Sans Mono"], "fallback", False),
+    find_font(["DejaVuSans.ttf"], ["DejaVu Sans"], "fallback", False),
+    find_font(["NotoSansMono-Regular.ttf"], ["Noto Sans Mono"], "fallback", False),
+    find_font(["NotoSansSymbols2-Regular.ttf"], ["Noto Sans Symbols 2"], "fallback", False),
+) if p]
 from fontTools.ttLib import TTFont  # noqa: E402
 
 def _cmap(path):
