@@ -41,9 +41,10 @@ and insert the CD later. Press `?` in the app to see all keys.
   share this pane. Turn either one off and the other gets the whole pane.
   With both off, the lyrics move here.
 
-The visualizers are a spectrum analyzer, stereo VU meters, an oscilloscope,
-a Discman with a spinning CD, and the cover disc (the album cover turning
-like a CD).
+The visualizers are a spectrum analyzer, stereo VU meters, an oscilloscope
+and a Discman with a spinning CD. None of them shows the cover: the album
+cover turning like a CD is the cover's spin mode (`c`), and while the cover
+spins `v` skips the Discman.
 
 ## Keys
 
@@ -56,8 +57,8 @@ like a CD).
 | `←` / `→` | seek 5 s | `<` / `>` (or shift + `←` `→`) | seek 30 s |
 | `+` / `-` | volume | `s` | shuffle on / off |
 | `r` | repeat: off / track / disc | `u` | resume where you stopped last time |
-| `v` | visualizer: spectrum / VU / scope / Discman / cover disc / off | `t` | next theme |
-| `c` | cover: static / spinning / off | `C` | next cover renderer |
+| `v` | visualizer: spectrum / VU / scope / Discman / off | `t` | next theme |
+| `c` | cover: static / spinning CD / off | `C` | next cover renderer |
 | `l` | lyrics: off / under the tracks / full column | `[` / `]` | lyrics 0.25 s earlier / later |
 | `m` | look the disc up online again | `R` | rip the disc |
 | `e` | eject / close the tray | `?` | help |
@@ -80,11 +81,11 @@ and you scroll them yourself. Lyrics are off until you press `l`.
 
 The cover comes from the Cover Art Archive. To use your own picture, save it
 as `~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file always
-wins. `c` shows it still, as a spinning disc, or not at all; with the cover
-off nothing is downloaded. `C` switches how the picture is drawn: kitty
-graphics, quarter blocks, half blocks, braille or ASCII. The default, `auto`,
-uses kitty graphics where the terminal supports them and half blocks
-elsewhere.
+wins. `c` shows it still, cut into a CD that spins while the music plays,
+or not at all; with the cover off nothing is downloaded. `C` switches how
+the picture is drawn: kitty graphics, quarter blocks, half blocks, braille
+or ASCII. The default, `auto`, uses kitty graphics where the terminal
+supports them and half blocks elsewhere.
 
 ## Ripping audio CDs
 
@@ -115,7 +116,7 @@ edits are kept. `-d` on the command line is not saved.
 | `device` | `"/dev/sr0"` | the CD drive |
 | `theme` | `"hifi"` | theme name; a partial name such as `"amber"` or `"nord"` works |
 | `volume` | `80` | 0–100 |
-| `visualizer` | `"spectrum"` | `spectrum`, `vu`, `scope`, `discman`, `coverdisc` or `off` |
+| `visualizer` | `"spectrum"` | `spectrum`, `vu`, `scope`, `discman` or `off` |
 | `mpris` | `true` | let media keys, `playerctl` and desktop widgets control spndl |
 | `rip_dir` | `"~/Discs"` | where rips are saved |
 | `paranoia` | `"off"` | error checking while playing: `off`, `overlap` or `full`; the checked modes need `cdparanoia` and make track starts and seeks slower. Rips always use full checking. |
