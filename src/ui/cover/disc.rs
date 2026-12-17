@@ -60,7 +60,21 @@ pub const HIGHLIGHT_STRENGTH: f32 = 0.16;
 ///
 /// Never panics: an empty image or a non-finite input gives `None`.
 pub fn disc_sample(image: &RgbImage, x: f32, y: f32, angle: f64) -> Option<Rgb> {
-    if !(x.is_finite() && y.is_finite() && angle.is_finite()) {
+    if !angle.is_finite() {
+        return None;
+    }
+    disc_sample_turned(image, x, y, angle.sin() as f32, angle.cos() as f32)
+}
+
+/// Cosine of [`HIGHLIGHT_HALF_WIDTH`] less a safety margin: a direction
+/// whose cosine to [`HIGHLIGHT_DIR`] is below this is surely outside the
+/// wedge, so the `atan2` is skipped (the result is the same either way).
+const HIGHLIGHT_SKIP_COS: f32 = 0.92;
+
+/// [`disc_sample`] with the angle's sine and cosine already taken, so a
+/// sampler at a fixed angle does not recompute them for every point.
+fn disc_sample_turned(image: &RgbImage, x: f32, y: f32, sin: f32, cos: f32) -> Option<Rgb> {
+    if !(x.is_finite() && y.is_finite()) {
         return None;
     }
     let (w, h) = image.dimensions();
@@ -76,16 +90,20 @@ pub fn disc_sample(image: &RgbImage, x: f32, y: f32, angle: f64) -> Option<Rgb> 
     if r < HUB_RADIUS * DISC_RADIUS {
         return Some(HUB_RGB);
     }
-    let (sin, cos) = (angle.sin() as f32, angle.cos() as f32);
     let u = 0.5 + cos * dx + sin * dy;
     let v = 0.5 - sin * dx + cos * dy;
     let mut rgb = bilinear_centre_square(image, u, v).map(f32::from);
 
     // Highlight: fixed in screen space, so computed from the unrotated x, y.
-    let diff = (dy.atan2(dx) - HIGHLIGHT_DIR + std::f32::consts::PI)
-        .rem_euclid(std::f32::consts::TAU)
-        - std::f32::consts::PI;
-    let wedge = (1.0 - diff.abs() / HIGHLIGHT_HALF_WIDTH).max(0.0);
+    let toward = (dx * HIGHLIGHT_DIR.cos() + dy * HIGHLIGHT_DIR.sin()) / r;
+    let wedge = if toward < HIGHLIGHT_SKIP_COS {
+        0.0
+    } else {
+        let diff = (dy.atan2(dx) - HIGHLIGHT_DIR + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        (1.0 - diff.abs() / HIGHLIGHT_HALF_WIDTH).max(0.0)
+    };
     if wedge > 0.0 {
         let t = HIGHLIGHT_STRENGTH * wedge * wedge * (3.0 - 2.0 * wedge);
         for c in &mut rgb {
@@ -124,16 +142,27 @@ fn bilinear_centre_square(image: &RgbImage, u: f32, v: f32) -> [u8; 3] {
 }
 
 /// [`disc_sample`] at a fixed angle, as a [`Sampler`] for the text
-/// renderers (and per pixel for the kitty frames).
+/// renderers. The angle's sine and cosine are taken once, in [`Self::new`].
 #[derive(Clone, Copy)]
 pub struct DiscSampler<'a> {
-    pub image: &'a RgbImage,
-    pub angle: f64,
+    image: &'a RgbImage,
+    /// `None` for a non-finite angle (every sample is empty then).
+    turn: Option<(f32, f32)>,
+}
+
+impl<'a> DiscSampler<'a> {
+    pub fn new(image: &'a RgbImage, angle: f64) -> Self {
+        let turn = angle
+            .is_finite()
+            .then(|| (angle.sin() as f32, angle.cos() as f32));
+        DiscSampler { image, turn }
+    }
 }
 
 impl Sampler for DiscSampler<'_> {
     fn sample(&self, x: f32, y: f32) -> Option<Rgb> {
-        disc_sample(self.image, x, y, self.angle)
+        let (sin, cos) = self.turn?;
+        disc_sample_turned(self.image, x, y, sin, cos)
     }
 }
 
@@ -164,6 +193,49 @@ mod tests {
 
     fn solid(w: u32, h: u32, rgb: Rgb) -> RgbImage {
         RgbImage::from_pixel(w, h, Px(rgb))
+    }
+
+    /// The highlight wedge as first written: `atan2` for every point.
+    fn wedge_reference(dx: f32, dy: f32) -> f32 {
+        let diff = (dy.atan2(dx) - HIGHLIGHT_DIR + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        (1.0 - diff.abs() / HIGHLIGHT_HALF_WIDTH).max(0.0)
+    }
+
+    #[test]
+    fn skipping_the_atan2_never_changes_the_highlight() {
+        // Wherever the shortcut skips, the reference wedge is zero.
+        let n = 801;
+        for j in 0..n {
+            for i in 0..n {
+                let dx = i as f32 / (n - 1) as f32 - 0.5;
+                let dy = j as f32 / (n - 1) as f32 - 0.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                if r < 1e-3 {
+                    continue;
+                }
+                let toward = (dx * HIGHLIGHT_DIR.cos() + dy * HIGHLIGHT_DIR.sin()) / r;
+                if toward < HIGHLIGHT_SKIP_COS {
+                    assert_eq!(wedge_reference(dx, dy), 0.0, "({dx},{dy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sampler_matches_disc_sample() {
+        let img = RgbImage::from_fn(40, 30, |x, y| Px([(x * 6) as u8, (y * 8) as u8, 77]));
+        for angle in [0.0, 0.7, 2.0, -1.3, 5.9] {
+            let s = DiscSampler::new(&img, angle);
+            for j in 0..50 {
+                for i in 0..50 {
+                    let (x, y) = (i as f32 / 49.0, j as f32 / 49.0);
+                    assert_eq!(s.sample(x, y), disc_sample(&img, x, y, angle));
+                }
+            }
+        }
+        assert_eq!(DiscSampler::new(&img, f64::NAN).sample(0.8, 0.5), None);
     }
 
     #[test]

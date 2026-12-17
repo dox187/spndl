@@ -123,7 +123,7 @@ fn draw_main(
 /// visualizer's inner area; `prev_disc_square` is where the kitty disc went
 /// last frame (its frames are made for that size). Kitty draws the frame for
 /// the current angle once one is uploaded; until then, and in the other
-/// modes, the braille/ASCII spin is drawn. Without a picture the caller uses
+/// modes, the text-renderer spin is drawn. Without a picture the caller uses
 /// `VizState::render`, which draws `viz::draw_disc()`.
 fn draw_cover_disc(
     f: &mut Frame,
