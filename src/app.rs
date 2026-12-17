@@ -1675,15 +1675,13 @@ impl App {
     }
 }
 
-/// The lookup query for track `i` of `disc`, from `meta`. `None` when there
-/// is no metadata or the track is not in it: we never search for "Track 03".
-/// The artist is the track artist, falling back to the album artist (this
-/// matters on compilations).
 /// The next `l` state. In the lower-left placement (`lower`) split and full
 /// mean the same, so the key toggles off ↔ on; otherwise the cycle is off →
-/// split → full → off, with split skipped when `split_ok` is false.
+/// split → full → off, with split skipped when `split_ok` is false. A split
+/// left over from a bigger window is drawn as full without room, so the key
+/// then goes on to off, as from full.
 fn next_lyrics_mode(cur: LyricsMode, lower: bool, split_ok: bool) -> LyricsMode {
-    if lower {
+    if lower || (cur == LyricsMode::Split && !split_ok) {
         if cur.is_on() {
             LyricsMode::Off
         } else {
@@ -1717,6 +1715,10 @@ fn scroll_target_for(plan: &LayoutPlan, focus: Focus) -> Focus {
     }
 }
 
+/// The lookup query for track `i` of `disc`, from `meta`. `None` when there
+/// is no metadata or the track is not in it: we never search for "Track 03".
+/// The artist is the track artist, falling back to the album artist (this
+/// matters on compilations).
 fn lyrics_query_for(disc: &DiscInfo, meta: Option<&DiscMeta>, i: usize) -> Option<LyricsQuery> {
     let m = meta?;
     let t = disc.tracks.get(i).filter(|t| !t.is_data)?;
@@ -2936,9 +2938,14 @@ mod tests {
             next_lyrics_mode(LyricsMode::Full, false, false),
             LyricsMode::Off
         );
-        // A split left over from a bigger window still advances.
+        // A split left over from a bigger window is drawn as full, so the
+        // next press turns the lyrics off instead of seeming to do nothing.
         assert_eq!(
             next_lyrics_mode(LyricsMode::Split, false, false),
+            LyricsMode::Off
+        );
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Split, false, true),
             LyricsMode::Full
         );
     }
