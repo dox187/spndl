@@ -10,7 +10,7 @@ the track list. One key rips the disc to tagged FLAC files.
 ## Install & run
 
 ```sh
-git clone https://github.com/ghostfrogcherry/spndl
+git clone https://github.com/dox187/spndl
 cargo install --path spndl        # puts `spndl` in ~/.cargo/bin
 ```
 
