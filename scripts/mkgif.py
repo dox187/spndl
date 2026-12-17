@@ -32,6 +32,9 @@ XDG = {
     "XDG_CACHE_HOME": os.path.join(SMOKE, "cache"),
     "XDG_STATE_HOME": os.path.join(SMOKE, "state"),
     "XDG_DATA_HOME": os.path.join(SMOKE, "data"),
+    # HOME too: the default rip_dir "~/Discs" must not resolve to the real home
+    # (the simulated rip creates directories there). The rip panel still shows "~/Discs".
+    "HOME": os.path.join(SMOKE, "home"),
 }
 SANDBOX_CONFIG = """\
 volume = 0
@@ -75,8 +78,10 @@ FONT = find_font(
     ["JetBrainsMono Nerd Font Mono:style=Regular", "DejaVu Sans Mono"],
     "primary")
 FONT_B = find_font(
-    [os.path.basename(FONT).replace("Regular", "Bold"),
-     "DejaVuSansMono-Bold.ttf"],
+    # Same family as FONT first; a name without "Regular" must not map to itself.
+    ([os.path.basename(FONT).replace("Regular", "Bold")]
+     if "Regular" in os.path.basename(FONT) else [])
+    + ["DejaVuSansMono-Bold.ttf"],
     [], "bold")
 CAP_DT = 0.13  # seconds between captures
 
@@ -110,7 +115,7 @@ def tmux(*args):
 
 
 def prepare_sandbox():
-    """Fresh XDG dirs plus a config with the volume muted."""
+    """Fresh XDG dirs and fake HOME plus a config with the volume muted."""
     if not os.path.isfile(APP):
         sys.exit(f"mkgif.py: {APP} not found; run `cargo build --release` first")
     shutil.rmtree(SMOKE, ignore_errors=True)

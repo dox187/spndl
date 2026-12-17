@@ -185,7 +185,8 @@ title, album and length once the disc's metadata is known, and cached under
   network errors each get a short note instead. A "not found" answer is
   remembered for 7 days.
 
-Demo mode generates its own lyrics and makes no request.
+The plain demo disc generates its own lyrics and makes no request; with
+`--disc-id` lyrics are looked up for real.
 
 ## Network services
 
@@ -206,8 +207,10 @@ spndl learns what is in the drive, and they happen whenever a disc is read.
 Results are cached under `~/.cache/spndl/` (metadata, `lyrics/`, `covers/`),
 so a disc is fetched once. To use your own cover, put a picture at
 `~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file always wins
-over a download. Demo mode makes no lyrics or cover requests (`--demo
---disc-id` makes one MusicBrainz request).
+over a download. The plain demo disc (`--demo`) makes no network requests.
+`--demo --disc-id` treats the disc as real: it fetches the TOC and metadata
+(MusicBrainz, possibly gnudb), and lyrics and cover are looked up as for a real
+disc, subject to `lyrics` / `cover`.
 
 ## Cover disc visualizer
 
