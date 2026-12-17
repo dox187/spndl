@@ -470,59 +470,98 @@ impl Config {
 /// Column the per-key comments of a freshly created config start at.
 const COMMENT_COLUMN: usize = 26;
 
+/// The generated comment of every known key: `(key, current text, older
+/// generated texts)`. The writer replaces an older generated comment with
+/// the current one when it sets the key; any other comment is the user's
+/// and stays.
+const KEY_COMMENTS: [(&str, &str, &[&str]); 13] = [
+    ("device", "CD device; -d overrides it for one run", &[]),
+    ("theme", "t", &[]),
+    ("volume", "+ / -", &[]),
+    (
+        "visualizer",
+        "v: spectrum | vu | scope | discman | coverdisc | off",
+        &[
+            "spectrum | vu | scope | discman",
+            "spectrum | vu | scope | discman | coverdisc",
+            "spectrum | vu | scope | discman | coverdisc | off",
+            "v: spectrum | vu | scope | discman",
+            "v: spectrum | vu | scope | discman | coverdisc",
+        ],
+    ),
+    ("mpris", "media keys / playerctl over D-Bus", &[]),
+    ("rip_dir", "where rips are saved", &[]),
+    (
+        "paranoia",
+        "read check while playing: off | overlap | full",
+        &[],
+    ),
+    ("shuffle", "s", &[]),
+    ("repeat", "r: off | track | disc", &[]),
+    (
+        "lyrics",
+        "l: off | split | full; lookups happen only while shown",
+        &[
+            "l: lyrics pane shown; lookups happen only while it is shown",
+            "l: lyrics pane shown; lookups only while it is shown",
+            "l: off | split | full; lookups only while shown",
+        ],
+    ),
+    (
+        "cover",
+        "c: static | spin | off; off also means nothing is downloaded",
+        &["a: cover shown; false also means nothing is downloaded"],
+    ),
+    (
+        "cover_renderer",
+        "C: auto | kitty | quarterblock | halfblock | braille | ascii",
+        &[
+            "A: auto | kitty | braille | ascii",
+            "A: auto | kitty | halfblock | braille | ascii",
+            "A: auto | kitty | quarterblock | halfblock | braille | ascii",
+        ],
+    ),
+    (
+        "lyrics_offset_ms",
+        "global sync offset; set by hand only",
+        &[],
+    ),
+];
+
+/// The current generated comment of a known key.
+fn key_comment(key: &str) -> Option<&'static str> {
+    KEY_COMMENTS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, current, _)| *current)
+}
+
 /// The config written by [`Config::ensure_file`]: every key at its default,
 /// each with a comment naming the key that changes it (or what it is for).
 fn default_file_contents() -> String {
     let d = Config::default();
-    let entries: [(&str, Value, &str); 13] = [
-        (
-            "device",
-            d.device.as_str().into(),
-            "CD device; -d overrides it for one run",
-        ),
-        ("theme", d.theme.as_str().into(), "t"),
-        ("volume", i64::from(d.volume).into(), "+ / -"),
-        (
-            "visualizer",
-            d.visualizer.as_str().into(),
-            "v: spectrum | vu | scope | discman | coverdisc | off",
-        ),
-        ("mpris", d.mpris.into(), "media keys / playerctl over D-Bus"),
-        ("rip_dir", d.rip_dir.as_str().into(), "where rips are saved"),
-        (
-            "paranoia",
-            d.paranoia.as_str().into(),
-            "read check while playing: off | overlap | full",
-        ),
-        ("shuffle", d.shuffle.into(), "s"),
-        ("repeat", d.repeat.label().into(), "r: off | track | disc"),
-        (
-            "lyrics",
-            d.lyrics.label().into(),
-            "l: off | split | full; lookups happen only while shown",
-        ),
-        (
-            "cover",
-            d.cover.label().into(),
-            "c: static | spin | off; off also means nothing is downloaded",
-        ),
-        (
-            "cover_renderer",
-            d.cover_renderer.label().into(),
-            "A: auto | kitty | quarterblock | halfblock | braille | ascii",
-        ),
-        (
-            "lyrics_offset_ms",
-            i64::from(d.lyrics_offset_ms).into(),
-            "global sync offset; set by hand only",
-        ),
+    let values: [(&str, Value); 13] = [
+        ("device", d.device.as_str().into()),
+        ("theme", d.theme.as_str().into()),
+        ("volume", i64::from(d.volume).into()),
+        ("visualizer", d.visualizer.as_str().into()),
+        ("mpris", d.mpris.into()),
+        ("rip_dir", d.rip_dir.as_str().into()),
+        ("paranoia", d.paranoia.as_str().into()),
+        ("shuffle", d.shuffle.into()),
+        ("repeat", d.repeat.label().into()),
+        ("lyrics", d.lyrics.label().into()),
+        ("cover", d.cover.label().into()),
+        ("cover_renderer", d.cover_renderer.label().into()),
+        ("lyrics_offset_ms", i64::from(d.lyrics_offset_ms).into()),
     ];
     let mut out = String::from(
         "# spndl settings. Created at first start; the app writes the settings\n\
          # changed in the interface back here. Comments and unknown keys are kept.\n\n",
     );
-    for (key, value, comment) in entries {
+    for (key, value) in values {
         let line = format!("{key} = {}", value.decorated("", ""));
+        let comment = key_comment(key).unwrap_or_default();
         out.push_str(&format!("{line:<COMMENT_COLUMN$}# {comment}\n"));
     }
     out
@@ -532,17 +571,59 @@ fn default_file_contents() -> String {
 /// and its decor (leading comments, trailing `# ...`). A missing key is
 /// appended, so a config written by an older version gets a key the first
 /// time that key changes.
+///
+/// For a known key the trailing comment is then tidied: an older generated
+/// comment becomes the current one, a comment the user wrote keeps its text,
+/// and either starts at the usual column.
 fn set_key(doc: &mut DocumentMut, key: &str, value: impl Into<Value>) {
     let mut value = value.into();
     match doc.get_mut(key).and_then(Item::as_value_mut) {
         Some(old) => {
             *value.decor_mut() = old.decor().clone();
             *old = value;
+            refresh_comment(key, old);
         }
         None => {
             doc[key] = Item::Value(value);
         }
     }
+}
+
+/// See [`set_key`]: refreshes a stale generated trailing comment of a known
+/// key and puts the comment at [`COMMENT_COLUMN`].
+fn refresh_comment(key: &str, value: &mut Value) {
+    let Some((_, current, stale)) = KEY_COMMENTS.iter().find(|(k, _, _)| *k == key) else {
+        return;
+    };
+    let suffix = value
+        .decor()
+        .suffix()
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    // Only a plain `   # text` suffix is touched.
+    let Some(hash) = suffix.find('#') else {
+        return;
+    };
+    if !suffix[..hash].trim().is_empty() || suffix.contains('\n') {
+        return;
+    }
+    let text = suffix[hash + 1..].trim_end();
+    let body = text.trim_start();
+    let body = if stale.contains(&body) { current } else { body };
+    let prefix_len = value
+        .decor()
+        .prefix()
+        .and_then(|p| p.as_str())
+        .map_or(0, str::len);
+    let used =
+        key.len() + " =".len() + prefix_len + value.clone().decorated("", "").to_string().len();
+    let pad = " ".repeat(COMMENT_COLUMN.saturating_sub(used).max(1));
+    let rest = if body.is_empty() {
+        String::new()
+    } else {
+        format!(" {body}")
+    };
+    value.decor_mut().set_suffix(format!("{pad}#{rest}"));
 }
 
 /// Writes `bytes` to a temp file beside `path` and renames it over `path`.
@@ -699,7 +780,7 @@ mod tests {
         assert!(Config::save_changes(&path, &prev, &now).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "lyrics = \"split\" # l\ncover = \"spin\" # a\n"
+            "lyrics = \"split\"          # l\ncover = \"spin\"            # a\n"
         );
     }
 
@@ -824,6 +905,10 @@ mod tests {
         assert!(src.contains("visualizer = \"spectrum\" "));
         assert!(src.contains("| coverdisc | off\n"));
         assert!(src.contains("cover_renderer = \"auto\" "));
+        assert!(src.contains("# C: auto | kitty | quarterblock | halfblock | braille | ascii\n"));
+        assert!(!src.contains("# A:"));
+        assert!(src.contains("# c: static | spin | off;"));
+        assert!(src.contains("# l: off | split | full;"));
         assert!(src.contains("lyrics_offset_ms = 0 "));
     }
 
@@ -914,7 +999,7 @@ mod tests {
         let after = fs::read_to_string(&path).unwrap();
         assert_eq!(
             after,
-            before.replace("lyrics = \"off\" ", "lyrics = \"full\" ")
+            before.replace("lyrics = \"off\"  ", "lyrics = \"full\" ")
         );
         assert!(after.contains("lyrics_offset_ms = 0 "));
     }
@@ -964,7 +1049,7 @@ theme = \"amber\"   # t, my favourite
 future_key = [1, 2]  # unknown to this version
 
 # loud
-volume = 35 # + / -
+volume = 35               # + / -
 visualizer = \"vu\"
 shuffle = true
 repeat = \"disc\"
@@ -996,12 +1081,111 @@ repeat = \"disc\"
             after,
             before
                 .replace("theme = \"hifi\"  ", "theme = \"Nord\"  ")
-                .replace("visualizer = \"spectrum\"", "visualizer = \"discman\"")
+                .replace("visualizer = \"spectrum\" ", "visualizer = \"discman\"  ")
         );
         let c = Config::load_from(&path);
         assert_eq!(c.theme, "Nord");
         assert_eq!(c.visualizer, "discman");
         assert_eq!(c.device, "/dev/sr0");
+    }
+
+    /// A config as the older versions wrote it, with the stale comments.
+    const STALE_FILE: &str = "theme = \"hifi\"  # t\n\
+        visualizer = \"spectrum\" # v: spectrum | vu | scope | discman | coverdisc\n\
+        lyrics = \"off\"  # l: lyrics pane shown; lookups happen only while it is shown\n\
+        cover = \"spin\"  # a: cover shown; false also means nothing is downloaded\n\
+        cover_renderer = \"auto\" # A: auto | kitty | halfblock | braille | ascii\n";
+
+    #[test]
+    fn save_changes_refreshes_stale_generated_comments() {
+        let tmp = TempDir::new("stale");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, STALE_FILE).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            visualizer: "scope".into(),
+            lyrics: LyricsMode::Split,
+            cover: CoverView::Off,
+            cover_renderer: CoverRenderer::Kitty,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            "theme = \"hifi\"  # t\n\
+             visualizer = \"scope\"      # v: spectrum | vu | scope | discman | coverdisc | off\n\
+             lyrics = \"split\"          # l: off | split | full; lookups happen only while shown\n\
+             cover = \"off\"             # c: static | spin | off; off also means nothing is downloaded\n\
+             cover_renderer = \"kitty\"  # C: auto | kitty | quarterblock | halfblock | braille | ascii\n"
+        );
+        // The file still parses and the comment column is the generated one.
+        let c = Config::load_from(&path);
+        assert_eq!(c.cover_renderer, CoverRenderer::Kitty);
+        for line in after.lines().skip(1) {
+            assert_eq!(line.find('#'), Some(COMMENT_COLUMN), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn save_changes_keeps_user_written_comments() {
+        let tmp = TempDir::new("usercomment");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "# mine\ncover_renderer = \"auto\" # my pick, do not touch\n\
+             cover = \"spin\" # A: something I wrote myself\nvolume = 50\n",
+        )
+        .unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            cover_renderer: CoverRenderer::Braille,
+            cover: CoverView::Off,
+            volume: 60,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        // Text kept (the column is still tidied); an unknown value of a
+        // different key is not mistaken for a stale comment.
+        assert!(after.starts_with("# mine\n"), "{after}");
+        assert!(
+            after.contains("cover_renderer = \"braille\" # my pick, do not touch\n"),
+            "{after}"
+        );
+        assert!(after.contains("# A: something I wrote myself\n"), "{after}");
+        // A key without a comment stays without one.
+        assert!(after.contains("volume = 60\n"), "{after}");
+    }
+
+    #[test]
+    fn save_changes_refreshes_only_the_keys_it_writes() {
+        let tmp = TempDir::new("onlywritten");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, STALE_FILE).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            theme: "Nord".into(),
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            STALE_FILE.replace("theme = \"hifi\"  ", "theme = \"Nord\"            ")
+        );
+    }
+
+    #[test]
+    fn every_stale_comment_is_distinct_from_the_current_one() {
+        for (key, current, stale) in KEY_COMMENTS {
+            assert!(!stale.contains(&current), "{key}");
+        }
+        // The renderer comment names C, never the freed A.
+        assert!(key_comment("cover_renderer").unwrap().starts_with("C: "));
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub struct App {
     /// `ui::draw_main`, read by [`App::layout_input`] for key handling
     /// (split availability, Tab).
     pub main_area: ratatui::layout::Rect,
-    /// `cover_renderer` as configured; `auto` until `A` picks one.
+    /// `cover_renderer` as configured; `auto` until `C` picks one.
     pub cover_renderer: CoverRenderer,
     /// Kitty graphics with Unicode placeholders detected (feeds `auto`).
     kitty_auto: bool,
@@ -172,9 +172,10 @@ impl App {
         let themes = theme::all_themes();
         let theme_idx = theme::find_theme(&themes, &cfg.theme).unwrap_or(0);
         // A disc visualizer is not allowed while the cover spins.
-        let viz_kind = VizKind::from_name(&cfg.visualizer)
-            .unwrap_or(VizKind::Spectrum)
-            .allowed(cfg.cover == CoverView::Spin);
+        let viz_kind = visualizer_for_cover(
+            cfg.cover,
+            VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum),
+        );
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
         let (lyrics_tx, lyrics_rx) = channel();
@@ -1359,15 +1360,12 @@ impl App {
                 self.set_status(format!("theme: {name}"));
             }
             KeyCode::Char('v') => {
-                let next = self
-                    .viz
-                    .kind
-                    .next_allowed(self.cover_view == CoverView::Spin);
+                let next = next_visualizer(self.cover_view, self.viz.kind);
                 self.set_viz_kind(next);
                 self.set_status(format!("visualizer: {}", self.viz.kind.name()));
             }
             KeyCode::Char('c') => self.cycle_cover(),
-            KeyCode::Char('A') => self.next_cover_renderer(),
+            KeyCode::Char('C') => self.next_cover_renderer(),
             KeyCode::Char('e') => self.eject(),
             KeyCode::Char('R') => self.open_rip(),
             KeyCode::Char('D') if self.demo => {
@@ -1380,18 +1378,13 @@ impl App {
 
     // -- cover -------------------------------------------------------------
 
-    /// Switch the visualizer kind, cleaning up the cover disc's frames when
-    /// it is left and the static cover's kitty image when it is entered
-    /// (the cover box is hidden while the disc visualizer shows the cover).
+    /// Switch the visualizer kind. Leaving the cover disc drops its kitty
+    /// frames; nothing else follows (the cover is independent of `v`).
     fn set_viz_kind(&mut self, kind: VizKind) {
         let was_disc = self.viz.kind == VizKind::CoverDisc;
         self.viz.kind = kind;
         if was_disc && kind != VizKind::CoverDisc {
-            // The spinning cover box (if any) re-uploads what it needs.
-            self.spin_cache.clear();
             self.kitty_disc_clear();
-        } else if !was_disc && kind == VizKind::CoverDisc {
-            self.kitty_clear();
         }
         self.sync_focus();
     }
@@ -1488,7 +1481,7 @@ impl App {
                 if next == CoverView::Spin {
                     // Discman and the cover disc are not offered while the
                     // cover spins.
-                    let allowed = self.viz.kind.allowed(true);
+                    let allowed = visualizer_for_cover(next, self.viz.kind);
                     if allowed != self.viz.kind {
                         self.set_viz_kind(allowed);
                     }
@@ -1505,7 +1498,7 @@ impl App {
         self.set_status(format!("cover: {}", next.label()));
     }
 
-    /// The `A` key: kitty → quarterblock → halfblock → braille → ascii, saved as
+    /// The `C` key (Shift+c): kitty → quarterblock → halfblock → braille → ascii, saved as
     /// an explicit choice.
     fn next_cover_renderer(&mut self) {
         let mode = self.cover_mode().next();
@@ -1682,6 +1675,20 @@ impl App {
             }
         }
     }
+}
+
+/// The one link between `c` and `v`: while the cover spins, the discman and
+/// cover disc visualizers (which would draw a second disc) are not offered.
+/// `kind` itself if allowed, otherwise the next allowed one. Every other
+/// cover state leaves the visualizer alone.
+fn visualizer_for_cover(cover: CoverView, kind: VizKind) -> VizKind {
+    kind.allowed(cover == CoverView::Spin)
+}
+
+/// The `v` key: the next visualizer in the cycle, skipping the disc kinds
+/// only while the cover spins.
+fn next_visualizer(cover: CoverView, kind: VizKind) -> VizKind {
+    kind.next_allowed(cover == CoverView::Spin)
 }
 
 /// The next `l` state. In the lower-left placement (`lower`) split and full
@@ -3045,6 +3052,60 @@ mod tests {
         assert_eq!(VizKind::CoverDisc.allowed(true), VizKind::Spectrum);
         assert_eq!(VizKind::Off.allowed(true), VizKind::Off);
         assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
+    }
+
+    #[test]
+    fn c_and_v_are_independent_except_for_the_spin_skip() {
+        use CoverView::{Off, Spin, Static};
+        let kinds = [
+            VizKind::Spectrum,
+            VizKind::Vu,
+            VizKind::Scope,
+            VizKind::Discman,
+            VizKind::CoverDisc,
+            VizKind::Off,
+        ];
+        // A visualizer survives any cover state, except a disc kind under a
+        // spinning cover.
+        for cover in [Static, Spin, Off] {
+            for k in kinds {
+                let got = visualizer_for_cover(cover, k);
+                if cover == Spin && k.is_disc() {
+                    assert!(!got.is_disc() && got != VizKind::Off, "{cover:?} {k:?}");
+                } else {
+                    assert_eq!(got, k, "{cover:?} {k:?}");
+                }
+            }
+        }
+        // With a static or no cover the v cycle is the full one, coverdisc
+        // included.
+        for cover in [Static, Off] {
+            for k in kinds {
+                assert_eq!(next_visualizer(cover, k), k.next(), "{cover:?} {k:?}");
+            }
+        }
+        assert_eq!(
+            next_visualizer(Static, VizKind::Discman),
+            VizKind::CoverDisc
+        );
+        // A spinning cover skips both discs and nothing else.
+        assert_eq!(next_visualizer(Spin, VizKind::Scope), VizKind::Off);
+        for k in kinds {
+            assert!(!next_visualizer(Spin, k).is_disc());
+        }
+        // Cycling the cover through all its states never changes a
+        // non-disc visualizer, and a static cover keeps the cover disc.
+        let mut cover = Static;
+        let mut viz = VizKind::CoverDisc;
+        assert_eq!(visualizer_for_cover(cover, viz), viz);
+        cover = cover.next();
+        assert_eq!(cover, Spin);
+        viz = visualizer_for_cover(cover, viz);
+        assert_eq!(viz, VizKind::Spectrum);
+        for _ in 0..2 {
+            cover = cover.next();
+            assert_eq!(visualizer_for_cover(cover, viz), viz);
+        }
     }
 
     #[test]
