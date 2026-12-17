@@ -31,16 +31,48 @@ pub enum VizKind {
     /// case is drawn by `ui::draw_cover_disc`; [`VizState::render`] only
     /// draws the fallback disc (no cover, still loading, `cover = false`).
     CoverDisc,
+    /// No visualizer: the lower-left pane goes to the cover box, the lyrics
+    /// or an empty pane (see `ui::layout`). Draws nothing.
+    Off,
 }
 
 impl VizKind {
+    /// The plain `v` cycle: spectrum → vu → scope → discman → coverdisc →
+    /// off → spectrum.
     pub fn next(self) -> Self {
         match self {
             VizKind::Spectrum => VizKind::Vu,
             VizKind::Vu => VizKind::Scope,
             VizKind::Scope => VizKind::Discman,
             VizKind::Discman => VizKind::CoverDisc,
-            VizKind::CoverDisc => VizKind::Spectrum,
+            VizKind::CoverDisc => VizKind::Off,
+            VizKind::Off => VizKind::Spectrum,
+        }
+    }
+
+    /// A disc drawing that `cover = spin` makes redundant (discman,
+    /// coverdisc).
+    pub fn is_disc(self) -> bool {
+        matches!(self, VizKind::Discman | VizKind::CoverDisc)
+    }
+
+    /// The `v` cycle, skipping discman and coverdisc when `skip_discs`
+    /// (cover = spin).
+    pub fn next_allowed(self, skip_discs: bool) -> Self {
+        let mut k = self.next();
+        while skip_discs && k.is_disc() {
+            k = k.next();
+        }
+        k
+    }
+
+    /// `self` if allowed, otherwise the next allowed kind in the cycle
+    /// (used when the cover switches to spin while a disc kind is active).
+    pub fn allowed(self, skip_discs: bool) -> Self {
+        if skip_discs && self.is_disc() {
+            self.next_allowed(true)
+        } else {
+            self
         }
     }
 
@@ -51,6 +83,7 @@ impl VizKind {
             VizKind::Scope => "scope",
             VizKind::Discman => "discman",
             VizKind::CoverDisc => "coverdisc",
+            VizKind::Off => "off",
         }
     }
 
@@ -61,10 +94,17 @@ impl VizKind {
             "scope" => Some(VizKind::Scope),
             "disc" | "discman" | "cd" => Some(VizKind::Discman),
             "coverdisc" | "cover-disc" | "cover_disc" => Some(VizKind::CoverDisc),
+            "off" | "none" => Some(VizKind::Off),
             _ => None,
         }
     }
 }
+
+/// Outer height (borders included) of the compact VU strip: the L and R
+/// bars on adjacent rows plus the scale row. `ui::layout` sizes the strip
+/// under the cover box with it.
+#[allow(dead_code)] // SKELETON: used by ui::layout and the compact VU.
+pub const VU_HEIGHT: u16 = 5;
 
 /// Spin speed of every disc drawing at full speed, in turns per second
 /// (V4: one kitty frame of 60 per tick at 30 fps is half a turn per second).
@@ -180,6 +220,7 @@ impl VizState {
             VizKind::Discman => self.render_discman(area, buf, theme, info),
             // Without a cover: the drawn disc, sized to the whole pane.
             VizKind::CoverDisc => draw_disc(buf, theme, area, self.angle, self.is_spinning()),
+            VizKind::Off => {}
         }
     }
 
@@ -556,7 +597,13 @@ mod tests {
     #[test]
     fn cycle_and_names_include_the_cover_disc() {
         assert_eq!(VizKind::Discman.next(), VizKind::CoverDisc);
-        assert_eq!(VizKind::CoverDisc.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::CoverDisc.next(), VizKind::Off);
+        assert_eq!(VizKind::Off.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::from_name("off"), Some(VizKind::Off));
+        assert_eq!(VizKind::Scope.next_allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
         assert_eq!(VizKind::CoverDisc.name(), "coverdisc");
         assert_eq!(VizKind::from_name("coverdisc"), Some(VizKind::CoverDisc));
         assert_eq!(VizKind::from_name("CoverDisc"), Some(VizKind::CoverDisc));
@@ -571,7 +618,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 6);
     }
 
     #[test]

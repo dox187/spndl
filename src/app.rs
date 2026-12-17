@@ -14,7 +14,7 @@ use ratatui::DefaultTerminal;
 
 use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
-use crate::config::{Config, CoverRenderer, Settings};
+use crate::config::{Config, CoverRenderer, CoverView, LyricsMode, Settings};
 use crate::cover::{self, CoverEvent, CoverRequest, Picture};
 use crate::demo::{self, DemoBackend};
 use crate::lyrics::worker::{self as lyrics_worker, LyricsWorker};
@@ -32,10 +32,24 @@ use crate::ui::cover::spin::SpinCache;
 use crate::ui::cover::{CoverMode, CoverState, RenderCache};
 use crate::ui::kitty::{Detection, Kitty};
 use crate::ui::kitty_disc::KittyDisc;
+use crate::ui::layout::LayoutInput;
 use crate::ui::lyrics::LyricsView;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
 pub use crate::config::Repeat;
+
+/// Which list pane the scroll keys (↑ ↓ PgUp PgDn Home End) and Enter go
+/// to. Tab toggles it only while the track list and the lyrics are both
+/// visible (`LayoutPlan::tracks_and_lyrics`); entering split starts with
+/// `Tracks`. Enter plays only with `Tracks`.
+// SKELETON: remove the allow once the app part reads it.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Focus {
+    #[default]
+    Tracks,
+    Lyrics,
+}
 
 /// The rip overlay: choosing a method, or watching a running job.
 pub struct RipPanel {
@@ -95,9 +109,12 @@ pub struct App {
     rip_dir: std::path::PathBuf,
     paranoia: Paranoia,
     pub show_help: bool,
-    /// The lyrics pane is shown in the right column (`l`; config `lyrics`).
-    /// Lookups happen only while it is on.
-    pub lyrics_on: bool,
+    /// Lyrics step (`l`; config `lyrics`). Lookups happen only while it is
+    /// not `Off`, whatever the placement.
+    pub lyrics_mode: LyricsMode,
+    /// The pane the scroll keys and Enter go to.
+    #[allow(dead_code)] // SKELETON: read by the app part.
+    pub focus: Focus,
     /// Lyrics come from `demo::lyrics` (offline): the plain demo disc. With
     /// `--disc-id` the metadata is real, so lyrics are looked up for real.
     lyrics_demo: bool,
@@ -110,8 +127,13 @@ pub struct App {
     lyrics_sent: Option<LyricsAsk>,
     /// Time of the previous lyrics draw, for the smooth scroll.
     pub lyrics_last_draw: Option<Instant>,
-    /// `cover`: the cover box is shown (and covers are looked up).
-    pub cover_on: bool,
+    /// `cover`: what the cover box shows (`c`); covers are looked up while
+    /// it is not `Off`.
+    pub cover_view: CoverView,
+    /// The main area (terminal minus status line) of the last draw; set by
+    /// `ui::draw_main`, read by [`App::layout_input`] for key handling
+    /// (split availability, Tab).
+    pub main_area: ratatui::layout::Rect,
     /// `cover_renderer` as configured; `auto` until `A` picks one.
     pub cover_renderer: CoverRenderer,
     /// Kitty graphics with Unicode placeholders detected (feeds `auto`).
@@ -151,7 +173,10 @@ impl App {
         };
         let themes = theme::all_themes();
         let theme_idx = theme::find_theme(&themes, &cfg.theme).unwrap_or(0);
-        let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
+        // A disc visualizer is not allowed while the cover spins.
+        let viz_kind = VizKind::from_name(&cfg.visualizer)
+            .unwrap_or(VizKind::Spectrum)
+            .allowed(cfg.cover == CoverView::Spin);
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
         let (lyrics_tx, lyrics_rx) = channel();
@@ -204,14 +229,16 @@ impl App {
             rip_dir: cfg.rip_dir_path(),
             paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
             show_help: false,
-            lyrics_on: cfg.lyrics,
+            lyrics_mode: cfg.lyrics,
+            focus: Focus::Tracks,
             lyrics_demo: demo && !demo::has_real_disc(),
             lyrics_view,
             lyrics_worker,
             lyrics_rx,
             lyrics_sent: None,
             lyrics_last_draw: None,
-            cover_on: cfg.cover,
+            cover_view: cfg.cover,
+            main_area: ratatui::layout::Rect::default(),
             cover_renderer: cfg.cover_renderer,
             kitty_auto: false,
             cover: CoverState::Idle,
@@ -325,8 +352,8 @@ impl App {
             visualizer: self.viz.kind.name().to_string(),
             shuffle: self.shuffle,
             repeat: self.repeat,
-            lyrics: self.lyrics_on,
-            cover: self.cover_on,
+            lyrics: self.lyrics_mode,
+            cover: self.cover_view,
             cover_renderer: self.cover_renderer,
         }
     }
@@ -447,6 +474,20 @@ impl App {
         (before + elapsed, d.total_secs())
     }
 
+    /// The layout input for the current state and the main area of the
+    /// last draw. Drawing and key handling both plan from this, so they
+    /// agree on which panes are visible.
+    pub fn layout_input(&self) -> LayoutInput {
+        LayoutInput {
+            area: self.main_area,
+            lyrics: self.lyrics_mode,
+            cover: self.cover_view,
+            viz: self.viz.kind,
+            tracks: self.disc.as_ref().map_or(0, |d| d.tracks.len()),
+            cell_ratio: self.cell_ratio,
+        }
+    }
+
     pub fn now_info(&self) -> NowInfo {
         let state = self.player.shared.state();
         NowInfo {
@@ -557,7 +598,7 @@ impl App {
     /// pane is shown and only when the track, its query or the metadata state
     /// changed, so seeks and a pane that stays open cost nothing.
     fn sync_lyrics(&mut self) {
-        if !self.lyrics_on {
+        if !self.lyrics_mode.is_on() {
             return;
         }
         let ask = self.lyrics_ask();
@@ -590,8 +631,14 @@ impl App {
 
     /// The `l` key: track list <-> lyrics in the right column.
     fn toggle_lyrics(&mut self) {
-        self.lyrics_on = !self.lyrics_on;
-        if self.lyrics_on {
+        // SKELETON: off <-> full as before; the app part implements the
+        // off -> split -> full cycle with `layout::split_available`.
+        self.lyrics_mode = if self.lyrics_mode.is_on() {
+            LyricsMode::Off
+        } else {
+            LyricsMode::Full
+        };
+        if self.lyrics_mode.is_on() {
             // Showing the pane again retries a failed lookup.
             if matches!(self.lyrics_view.state, LyricsState::Error(_)) {
                 self.lyrics_sent = None;
@@ -757,7 +804,12 @@ impl App {
             if self.disc.as_ref().map(|d| d.disc_id.as_str()) != Some(ev.disc_id()) {
                 continue;
             }
-            let msg = cover_transition(&mut self.cover, &mut self.cover_pending, self.cover_on, ev);
+            let msg = cover_transition(
+                &mut self.cover,
+                &mut self.cover_pending,
+                self.cover_view.is_on(),
+                ev,
+            );
             if let Some(msg) = msg {
                 self.set_status(msg);
             }
@@ -1151,7 +1203,9 @@ impl App {
             KeyCode::Char('l') => self.toggle_lyrics(),
             KeyCode::Char('[') => self.shift_lyrics_offset(-LYRICS_OFFSET_STEP_MS),
             KeyCode::Char(']') => self.shift_lyrics_offset(LYRICS_OFFSET_STEP_MS),
-            code if self.lyrics_on && self.disc.is_some() && self.on_lyrics_scroll_key(code) => {}
+            code if self.lyrics_mode.is_on()
+                && self.disc.is_some()
+                && self.on_lyrics_scroll_key(code) => {}
             KeyCode::Esc => {
                 self.jump.clear();
                 self.status = None;
@@ -1265,7 +1319,7 @@ impl App {
     /// and never touches the network; a `--disc-id` demo disc is real and is
     /// looked up like a real one.
     fn request_cover(&mut self) {
-        if !self.cover_on || matches!(self.cover, CoverState::Ready(_)) {
+        if !self.cover_view.is_on() || matches!(self.cover, CoverState::Ready(_)) {
             return;
         }
         let Some(disc) = self.disc.as_ref() else {
@@ -1319,8 +1373,14 @@ impl App {
 
     /// The `a` key.
     fn toggle_cover(&mut self) {
-        self.cover_on = !self.cover_on;
-        if self.cover_on {
+        // SKELETON: static <-> off as before; the app part moves this to `c`
+        // with the static -> spin -> off cycle.
+        self.cover_view = if self.cover_view.is_on() {
+            CoverView::Off
+        } else {
+            CoverView::Static
+        };
+        if self.cover_view.is_on() {
             self.request_cover();
             self.set_status("cover on");
         } else {
@@ -1351,7 +1411,7 @@ impl App {
     /// whatever is due. Runs right after `terminal.draw()`.
     fn sync_kitty(&mut self) {
         let now = Instant::now();
-        if self.cover_on && self.cover_mode() == CoverMode::Kitty {
+        if self.cover_view.is_on() && self.cover_mode() == CoverMode::Kitty {
             if let (Some(p), Some(sq)) = (self.cover.picture(), self.cover_square) {
                 self.kitty.want(p, sq.width, sq.height, now);
             }
@@ -1364,7 +1424,7 @@ impl App {
             }
         }
         // The cover disc's frames (V4), for the square drawn last frame.
-        if self.cover_on
+        if self.cover_view.is_on()
             && self.cover_mode() == CoverMode::Kitty
             && self.viz.kind == VizKind::CoverDisc
         {
@@ -1632,18 +1692,6 @@ fn shifted_offset(offset_ms: i32, delta_ms: i32) -> i32 {
     offset_ms
         .saturating_add(delta_ms)
         .clamp(-LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MAX_MS)
-}
-
-/// L6: width of the right column. The track list keeps its 34 columns (a
-/// third on narrow terminals); the lyrics get about 40 % of the width, 34 to
-/// 64 columns, always leaving the left column at least 20.
-pub fn right_column_width(total: u16, lyrics: bool) -> u16 {
-    let list = if total >= 72 { 34 } else { total / 3 };
-    if !lyrics {
-        return list;
-    }
-    let want = (u32::from(total) * 2 / 5).clamp(34, 64) as u16;
-    want.min(total.saturating_sub(20)).max(list)
 }
 
 /// F7: an answer is applied only while the disc it was asked for is still
@@ -1969,6 +2017,7 @@ mod tests {
             VizKind::Scope,
             VizKind::Discman,
             VizKind::CoverDisc,
+            VizKind::Off,
         ] {
             assert_eq!(VizKind::from_name(kind.name()), Some(kind));
         }
@@ -2692,23 +2741,5 @@ mod tests {
         assert_eq!(shifted_offset(59_900, 250), LYRICS_OFFSET_MAX_MS);
         assert_eq!(shifted_offset(-59_900, -250), -LYRICS_OFFSET_MAX_MS);
         assert_eq!(shifted_offset(i32::MAX, 250), LYRICS_OFFSET_MAX_MS);
-    }
-
-    #[test]
-    fn right_column_widths_follow_the_plan() {
-        // The track list stays at 34 (a third on narrow terminals).
-        assert_eq!(right_column_width(80, false), 34);
-        assert_eq!(right_column_width(200, false), 34);
-        assert_eq!(right_column_width(60, false), 20);
-        // Lyrics: about 40 %, between 34 and 64 columns.
-        assert_eq!(right_column_width(80, true), 34);
-        assert_eq!(right_column_width(100, true), 40);
-        assert_eq!(right_column_width(140, true), 56);
-        assert_eq!(right_column_width(200, true), 64);
-        assert_eq!(right_column_width(400, true), 64);
-        // The left column always keeps at least 20.
-        assert_eq!(right_column_width(50, true), 30);
-        assert!(right_column_width(30, true) <= 10);
-        assert_eq!(right_column_width(0, true), 0);
     }
 }
