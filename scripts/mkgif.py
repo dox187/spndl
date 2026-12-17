@@ -103,26 +103,25 @@ TIMELINE = [
     (6.05, "C"),      # ... ascii ...
     (6.1, "C"),       # ... kitty (tmux has no graphics) ...
     (6.15, "C"),      # ... quarter block: clearly finer than half block
-    (11.5, "C"),      # back to half block
-    (15.0, "c"),      # cover spins (half block disc)
-    (20.0, "v"),      # VU meters
-    (22.5, "v"),      # oscilloscope
-    (25.0, "c"),      # cover off ...
-    (25.05, "c"),     # ... and static again
-    (25.3, "C"),      # four presses to quarter block again; it stays
-    (25.35, "C"),     # for the rest of the demo
-    (25.4, "C"),
-    (25.45, "C"),
-    (27.5, "v"),      # discman
-    (30.0, "v"),      # cover disc in quarter block ...
-    (33.0, "v"),      # ... then off ...
-    (33.05, "v"),     # ... and back to the spectrum
-    (34.5, "l"),      # synced lyrics, split with the track list
-    (38.5, "l"),      # full-width lyrics
-    (42.0, "l"),      # lyrics off
-    (42.8, "t"),      # next theme
-    (45.0, "t"),      # next theme
-    (47.5, None),     # hold, then end
+    (11.0, "C"),      # back to half block
+    (14.0, "c"),      # cover spins (half block disc)
+    (19.0, "v"),      # VU meters
+    (21.5, "v"),      # oscilloscope
+    (24.0, "c"),      # cover off ...
+    (24.05, "c"),     # ... and static again (v skips discman only while it spins)
+    (24.3, "C"),      # four presses to quarter block again; it stays
+    (24.35, "C"),     # for the rest of the demo
+    (24.4, "C"),
+    (24.45, "C"),
+    (26.5, "v"),      # discman
+    (30.0, "v"),      # visualizer off: the cover alone
+    (32.5, "v"),      # back to the spectrum
+    (34.0, "l"),      # synced lyrics, split with the track list
+    (38.0, "l"),      # full-width lyrics
+    (41.5, "l"),      # lyrics off
+    (42.3, "t"),      # next theme
+    (44.5, "t"),      # next theme
+    (47.0, None),     # hold, then end
 ]
 
 
