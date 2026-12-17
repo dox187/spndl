@@ -465,7 +465,14 @@ fn draw_empty(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
             width: art_w,
             height: art_h,
         };
-        viz::draw_disc(f.buffer_mut(), theme, art, app.frames as f64 * 0.01, false);
+        viz::draw_disc(
+            f.buffer_mut(),
+            theme,
+            art,
+            app.frames as f64 * 0.01,
+            false,
+            app.cell_ratio,
+        );
         let ty = art.y + art.height + 1;
         centered_text(f, theme, ty, inner, &title, true);
         centered_text(f, theme, ty + 2, inner, &hint, false);
