@@ -22,11 +22,13 @@ APP = os.path.join(REPO, "target", "release", "spndl")
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "assets", "demo.gif")
 COLS, ROWS = 100, 30
 SES = "spndlgif"
+# Own tmux server (never the user's): own socket, no user tmux.conf.
+TMUX = ["tmux", "-L", "pol-gif", "-f", "/dev/null"]
 SIZE = 15
 
 # The app runs in an XDG sandbox under target/ (git-ignored), never against the
 # real ~/.config, ~/.cache or ~/.local.
-SMOKE = os.path.join(REPO, "target", "smoke")
+SMOKE = os.path.join(REPO, "target", "smoke", "gif")
 XDG = {
     "XDG_CONFIG_HOME": os.path.join(SMOKE, "config"),
     "XDG_CACHE_HOME": os.path.join(SMOKE, "cache"),
@@ -36,11 +38,15 @@ XDG = {
     # (the simulated rip creates directories there). The rip panel still shows "~/Discs".
     "HOME": os.path.join(SMOKE, "home"),
 }
+# Starts on the half-block cover renderer; the timeline cycles to quarter block.
 SANDBOX_CONFIG = """\
 volume = 0
-lyrics = false
-cover = true
-cover_renderer = "auto"
+mpris = false
+theme = "nord"
+visualizer = "spectrum"
+lyrics = "off"
+cover = "static"
+cover_renderer = "halfblock"
 """
 
 
@@ -85,33 +91,42 @@ FONT_B = find_font(
     [], "bold")
 CAP_DT = 0.13  # seconds between captures
 
-# (time offset, tmux key) — None = just keep capturing.
+# (time offset, tmux key) — None = just keep capturing. Several entries with
+# nearly the same offset press keys back to back (frames are only captured
+# between entries, so the steps in between are not seen).
+# C cycles kitty -> quarterblock -> halfblock -> braille -> ascii -> kitty, so
+# from halfblock it takes four presses to reach quarterblock.
 TIMELINE = [
-    (0.9, "Enter"),   # play track 1: spectrum
-    (4.0, "v"),       # VU meters
-    (6.0, "v"),       # oscilloscope
-    (8.0, "v"),       # discman
-    (10.0, "l"),      # synced lyrics replace the track list
-    (15.0, "l"),      # back to the track list
-    (15.8, "a"),      # cover off ...
-    (17.0, "a"),      # ... and on again
-    (18.2, "v"),      # cover disc (braille; tmux has no kitty graphics)
-    (22.0, "A"),      # cover renderer: braille -> ascii
-    (25.0, "v"),      # back to spectrum (ascii cover)
-    (26.5, "t"),      # amber crt
-    (28.2, "t"),      # vaporwave
-    (30.0, "D"),      # swap in the demo game disc
-    (32.2, "R"),      # rip panel
-    (33.6, "Enter"),  # simulated rip: platformer time
-    (43.8, "Escape"), # close the done panel
-    (44.4, "D"),      # dvd movie disc
-    (46.6, "R"),      # movie rip chooser
-    (49.6, None),     # hold, then end
+    (0.9, "Enter"),   # play track 1: spectrum, static cover in half block
+    (6.0, "C"),       # braille ...
+    (6.05, "C"),      # ... ascii ...
+    (6.1, "C"),       # ... kitty (tmux has no graphics) ...
+    (6.15, "C"),      # ... quarter block: clearly finer than half block
+    (11.5, "C"),      # back to half block
+    (15.0, "c"),      # cover spins (half block disc)
+    (20.0, "v"),      # VU meters
+    (22.5, "v"),      # oscilloscope
+    (25.0, "c"),      # cover off ...
+    (25.05, "c"),     # ... and static again
+    (25.3, "C"),      # four presses to quarter block again; it stays
+    (25.35, "C"),     # for the rest of the demo
+    (25.4, "C"),
+    (25.45, "C"),
+    (27.5, "v"),      # discman
+    (30.0, "v"),      # cover disc in quarter block ...
+    (33.0, "v"),      # ... then off ...
+    (33.05, "v"),     # ... and back to the spectrum
+    (34.5, "l"),      # synced lyrics, split with the track list
+    (38.5, "l"),      # full-width lyrics
+    (42.0, "l"),      # lyrics off
+    (42.8, "t"),      # next theme
+    (45.0, "t"),      # next theme
+    (47.5, None),     # hold, then end
 ]
 
 
 def tmux(*args):
-    subprocess.run(["tmux", *args], check=False)
+    subprocess.run([*TMUX, *args], check=False, stderr=subprocess.DEVNULL)
 
 
 def prepare_sandbox():
@@ -129,7 +144,7 @@ def prepare_sandbox():
 
 def capture():
     r = subprocess.run(
-        ["tmux", "capture-pane", "-t", SES, "-ep"],
+        [*TMUX, "capture-pane", "-t", SES, "-ep"],
         capture_output=True, text=True,
     )
     return r.stdout
@@ -137,8 +152,9 @@ def capture():
 
 def record():
     prepare_sandbox()
-    tmux("kill-session", "-t", SES)
-    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in XDG.items())
+    tmux("kill-server")
+    env = " ".join(f"{k}={shlex.quote(v)}"
+                   for k, v in {**XDG, "COLORTERM": "truecolor"}.items())
     tmux("new-session", "-d", "-s", SES, "-x", str(COLS), "-y", str(ROWS),
          f"env {env} {shlex.quote(APP)} --demo")
     time.sleep(1.6)  # boot + first poll
@@ -152,7 +168,7 @@ def record():
             if key:
                 tmux("send-keys", "-t", SES, key)
     finally:
-        tmux("kill-session", "-t", SES)
+        tmux("kill-server")
     return frames
 
 
@@ -284,8 +300,40 @@ def font_for(ch, bold):
             return f
     return fnt  # tofu, but nothing has it
 
-# Full-block coverage: these should fill the whole cell, not leave seams.
-FILLERS = {"█": 1.0, "▓": 0.75, "▒": 0.5, "░": 0.25}
+# Shade blocks: the fg/bg mix covering the whole cell.
+SHADES = {"░": 0.25, "▒": 0.5, "▓": 0.75}
+
+# Quadrant bits: 1 = upper left, 2 = upper right, 4 = lower left, 8 = lower right.
+QUADRANTS = {
+    "▖": 4, "▗": 8, "▘": 1, "▙": 1 | 4 | 8, "▚": 1 | 8,
+    "▛": 1 | 2 | 4, "▜": 1 | 2 | 8, "▝": 2, "▞": 2 | 4, "▟": 2 | 4 | 8,
+}
+
+
+def block_rects(ch):
+    """Filled parts of a Block Elements glyph (U+2580-U+259F) as fractions of
+    the cell, (x0, y0, x1, y1) each, or None for a non-block character. The
+    shades are handled separately; U+2580-U+2590 and U+2594-U+2595 are halves,
+    eighths and the full block, U+2596-U+259F quadrants."""
+    cp = ord(ch)
+    if cp == 0x2580:                      # upper half
+        return [(0, 0, 1, 0.5)]
+    if 0x2581 <= cp <= 0x2588:            # lower 1/8 .. full block
+        return [(0, 1 - (cp - 0x2580) / 8, 1, 1)]
+    if 0x2589 <= cp <= 0x258F:            # left 7/8 .. 1/8
+        return [(0, 0, (0x2590 - cp) / 8, 1)]
+    if cp == 0x2590:                      # right half
+        return [(0.5, 0, 1, 1)]
+    if cp == 0x2594:                      # upper 1/8
+        return [(0, 0, 1, 1 / 8)]
+    if cp == 0x2595:                      # right 1/8
+        return [(7 / 8, 0, 1, 1)]
+    if ch in QUADRANTS:
+        bits = QUADRANTS[ch]
+        return [(x * 0.5, y * 0.5, x * 0.5 + 0.5, y * 0.5 + 0.5)
+                for x, y, bit in ((0, 0, 1), (1, 0, 2), (0, 1, 4), (1, 1, 8))
+                if bits & bit]
+    return None
 
 
 def render(rows):
@@ -299,13 +347,41 @@ def render(rows):
                 d.rectangle([x0, y, x1 - 1, y + CH - 1], fill=bg)
             if ch == " ":
                 continue
-            if ch in FILLERS:
-                mix = FILLERS[ch]
+            if ch in SHADES:
+                mix = SHADES[ch]
                 col = tuple(round(f * mix + b * (1 - mix)) for f, b in zip(fg, bg))
                 d.rectangle([x0, y, x1 - 1, y + CH - 1], fill=col)
                 continue
+            rects = block_rects(ch)
+            if rects is not None:
+                # Exact filled rectangles, snapped to the pixel grid so
+                # neighbouring cells meet without seams or gaps.
+                for fx0, fy0, fx1, fy1 in rects:
+                    rx0 = x0 + round(fx0 * (x1 - x0))
+                    rx1 = x0 + round(fx1 * (x1 - x0))
+                    ry0 = y + round(fy0 * CH)
+                    ry1 = y + round(fy1 * CH)
+                    if rx1 > rx0 and ry1 > ry0:
+                        d.rectangle([rx0, ry0, rx1 - 1, ry1 - 1], fill=fg)
+                continue
             d.text((x0, y), ch, font=font_for(ch, bold), fill=fg)
     return img
+
+
+def quantize_shared(rgb, colors=256, samples=40):
+    """One palette for every frame, built from an even sample of them.
+
+    Per-frame palettes make unchanged areas differ from frame to frame; with a
+    shared palette they stay pixel-identical, so Pillow only stores the changed
+    rectangle of each frame and the file stays small."""
+    step = max(1, len(rgb) // samples)
+    picked = rgb[::step]
+    sheet = Image.new("RGB", (W, H * len(picked)))
+    for i, im in enumerate(picked):
+        sheet.paste(im, (0, i * H))
+    pal = sheet.quantize(colors=colors, method=Image.Quantize.MEDIANCUT,
+                         dither=Image.Dither.NONE)
+    return [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in rgb]
 
 
 def main():
@@ -322,8 +398,8 @@ def main():
         out.append(text)
         durs.append(CAP_DT)
     print(f"{len(out)} unique frames")
-    imgs = [render(parse_frame(t)).quantize(colors=128, dither=Image.NONE)
-            for t in out]
+    rgb = [render(parse_frame(t)) for t in out]
+    imgs = quantize_shared(rgb)
     imgs[0].save(
         OUT, save_all=True, append_images=imgs[1:], loop=0,
         duration=[max(20, int(d * 1000)) for d in durs], optimize=True,
