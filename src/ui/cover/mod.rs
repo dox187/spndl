@@ -37,7 +37,7 @@ pub enum CoverMode {
 }
 
 impl CoverMode {
-    /// The `A` cycle: kitty → quarterblock → halfblock → braille → ascii →
+    /// The `C` cycle: kitty → quarterblock → halfblock → braille → ascii →
     /// kitty.
     pub fn next(self) -> Self {
         match self {

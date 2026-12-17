@@ -576,25 +576,27 @@ fn status_hint(lyrics_on: bool, both_panes: bool) -> &'static str {
     }
 }
 
-fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
-    let left = Line::from(vec![
-        Span::styled(
-            " SPNDL ",
-            Style::new()
-                .fg(theme.bg)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            status_hint(
-                app.lyrics_mode.is_on(),
-                layout::plan(&app.layout_input()).tracks_and_lyrics(),
-            ),
-            Style::new().fg(theme.dim),
-        ),
-    ]);
-    f.render_widget(Paragraph::new(left), area);
+/// The longest prefix of `hint` that ends on a whole hint item and fits in
+/// `width` columns. Items are separated by three spaces; items are dropped
+/// from the end, never cut mid-word. Empty when not even the first fits.
+fn fit_hint(hint: &str, width: usize) -> &str {
+    let mut best = "";
+    let ends = hint
+        .match_indices("   ")
+        .map(|(i, _)| i)
+        .chain(std::iter::once(hint.len()));
+    for end in ends {
+        let cand = &hint[..end];
+        if cand.chars().count() <= width {
+            best = cand;
+        } else {
+            break;
+        }
+    }
+    best
+}
 
+fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut right: Vec<Span> = Vec::new();
     if !app.jump.is_empty() {
         right.push(Span::styled(
@@ -612,6 +614,27 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         format!(" {} ▸ {} ", app.theme().name, app.viz.kind.name()),
         Style::new().fg(theme.dim),
     ));
+    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
+
+    let badge = " SPNDL ";
+    let room = (area.width as usize)
+        .saturating_sub(badge.chars().count())
+        .saturating_sub(right_w);
+    let hint = status_hint(
+        app.lyrics_mode.is_on(),
+        layout::plan(&app.layout_input()).tracks_and_lyrics(),
+    );
+    let left = Line::from(vec![
+        Span::styled(
+            badge,
+            Style::new()
+                .fg(theme.bg)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(fit_hint(hint, room), Style::new().fg(theme.dim)),
+    ]);
+    f.render_widget(Paragraph::new(left), area);
     f.render_widget(
         Paragraph::new(Line::from(right)).alignment(Alignment::Right),
         area,
@@ -966,6 +989,34 @@ mod tests {
         assert!(text("c").contains("static") && text("c").contains("spin"));
         assert!(text("u").contains("resume"));
         assert!(HELP_ROWS.iter().any(|r| r.3.contains("off")));
+    }
+
+    #[test]
+    fn fit_hint_drops_whole_items_from_the_end() {
+        let h = "  ␣ play   n/p track   l lyrics   R rip";
+        assert_eq!(fit_hint(h, 200), h);
+        assert_eq!(fit_hint(h, h.chars().count()), h);
+        assert_eq!(
+            fit_hint(h, h.chars().count() - 1),
+            "  ␣ play   n/p track   l lyrics"
+        );
+        assert_eq!(fit_hint(h, 20), "  ␣ play   n/p track");
+        assert_eq!(fit_hint(h, 19), "  ␣ play");
+        assert_eq!(fit_hint(h, 3), "");
+        // Every real hint, at every width, ends on a complete item.
+        for (lyrics, both) in [(false, false), (true, false), (true, true)] {
+            let full = status_hint(lyrics, both);
+            for w in 0..full.chars().count() + 5 {
+                let cut = fit_hint(full, w);
+                assert!(cut.chars().count() <= w, "{cut:?} > {w}");
+                assert!(full.starts_with(cut));
+                let rest = &full[cut.len()..];
+                assert!(
+                    cut.is_empty() || rest.is_empty() || rest.starts_with("   "),
+                    "{cut:?}"
+                );
+            }
+        }
     }
 
     #[test]
