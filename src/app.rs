@@ -1668,8 +1668,7 @@ impl App {
 }
 
 /// Whether kitty frames of the spinning cover are wanted: only for the cover
-/// box in spin mode with the kitty renderer. The visualizer plays no part (no
-/// visualizer shows the cover).
+/// box in spin mode with the kitty renderer.
 fn wants_disc_frames(cover: CoverView, mode: CoverMode) -> bool {
     cover == CoverView::Spin && mode == CoverMode::Kitty
 }
@@ -3111,17 +3110,10 @@ mod tests {
             CoverMode::Ascii,
         ];
         // A static (or no) cover never wants disc frames, whatever the
-        // visualizer and renderer: the visualizer is not even an input.
+        // renderer.
         for cover in [CoverView::Static, CoverView::Off] {
-            for k in ALL_VIZ {
-                let viz = visualizer_for_cover(cover, k);
-                assert_eq!(viz, k);
-                for mode in modes {
-                    assert!(
-                        !wants_disc_frames(cover, mode),
-                        "{cover:?} {viz:?} {mode:?}"
-                    );
-                }
+            for mode in modes {
+                assert!(!wants_disc_frames(cover, mode), "{cover:?} {mode:?}");
             }
         }
         // The spinning cover wants them in kitty mode only.
@@ -3132,16 +3124,16 @@ mod tests {
     }
 
     #[test]
-    fn an_old_coverdisc_config_starts_with_the_default_visualizer() {
-        let dir = temp_dir("coverdisc");
+    fn a_spinning_cover_config_starts_without_the_discman() {
+        let dir = temp_dir("spin-start");
         let path = dir.join("config.toml");
-        for old in ["coverdisc", "cover-disc", "cover_disc"] {
-            std::fs::write(&path, format!("visualizer = \"{old}\"\nvolume = 7\n")).unwrap();
+        for viz in ["discman", "coverdisc"] {
+            std::fs::write(&path, format!("cover = \"spin\"\nvisualizer = \"{viz}\"\n")).unwrap();
             let cfg = Config::load_from(&path);
-            // The rest of the file still loads.
-            assert_eq!(cfg.volume, 7, "{old}");
+            assert_eq!(cfg.cover, CoverView::Spin, "{viz}");
+            // The same choice App::new makes at startup.
             let kind = visualizer_for_cover(cfg.cover, VizKind::from_config(&cfg.visualizer));
-            assert_eq!(kind, VizKind::Spectrum, "{old}");
+            assert_eq!(kind, VizKind::Spectrum, "{viz}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

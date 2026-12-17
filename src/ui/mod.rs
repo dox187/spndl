@@ -161,7 +161,7 @@ fn recolor_border(buf: &mut Buffer, area: Rect, color: Color) {
 }
 
 /// The spinning cover disc with a picture (V1–V4), for the cover box in
-/// [`CoverView::Spin`] only (no visualizer shows the cover). `inner` is the
+/// [`CoverView::Spin`] only. `inner` is the
 /// pane's inner area; `prev_disc_square` is where the kitty disc went
 /// last frame (its frames are made for that size). Kitty draws the frame for
 /// the current angle once one is uploaded; until then, and in the other

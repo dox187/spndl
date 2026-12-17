@@ -1,5 +1,5 @@
-//! The spinning cover disc (`c` spin mode) in kitty mode (plan step V4).
-//! Only the cover box draws it; no visualizer shows the cover.
+//! The spinning cover disc (`c` spin mode) in kitty mode (plan step V4),
+//! drawn by the cover box.
 //!
 //! [`FRAMES`] pre-rotated RGBA pictures (transparent hole and surroundings,
 //! so a theme change needs no new upload), each its own image ID with a

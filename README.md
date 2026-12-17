@@ -42,9 +42,7 @@ and insert the CD later. Press `?` in the app to see all keys.
   With both off, the lyrics move here.
 
 The visualizers are a spectrum analyzer, stereo VU meters, an oscilloscope
-and a Discman with a spinning CD. None of them shows the cover: the album
-cover turning like a CD is the cover's spin mode (`c`), and while the cover
-spins `v` skips the Discman.
+and a Discman with a spinning CD (skipped while the cover spins).
 
 ## Keys
 

@@ -46,7 +46,7 @@ they add per unit of effort; within a tier, items are independent.
   hand; `l` toggles the pane.
 - ~~**Spinning cover disc**~~ — done: the cover cut into a spinning CD as
   the cover's spin mode (`c`; kitty pre-rotated frames, braille/ASCII cached
-  steps), easing on pause and stop. No `v` visualizer shows the cover.
+  steps), easing on pause and stop.
 - **Program mode + A-B repeat** — classic CD-player track programming
   (`P` to queue an order) and A-B loop within a track.
 - **Scrobbling** — ListenBrainz first (open API), Last.fm second.
