@@ -15,6 +15,7 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::Widget;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
+use unicode_width::UnicodeWidthStr;
 
 use crate::player::Shared;
 use crate::theme::Theme;
@@ -516,9 +517,16 @@ impl VizState {
 
         // Brand line.
         buf.set_string(bx + 2, by + 1, "SPNDL", accent);
-        buf.set_string(bx + 8, by + 1, "CD-P50 ／ スピンドル", dim);
+        // Measured in display cells: the katakana are double width. A narrow
+        // body drops them rather than letting the model name run into the badge.
         let dbb = "DBB◉";
-        buf.set_string(bx + bw - 2 - dbb.len() as u16, by + 1, dbb, dim);
+        let dbb_x = bx + bw - 2 - dbb.width() as u16;
+        let model = ["CD-P50 ／ スピンドル", "CD-P50"]
+            .into_iter()
+            .find(|m| bx + 8 + (m.width() as u16) < dbb_x)
+            .unwrap_or("");
+        buf.set_string(bx + 8, by + 1, model, dim);
+        buf.set_string(dbb_x, by + 1, dbb, dim);
 
         // LCD strip. (Geometric shapes only — U+23xx media symbols render as
         // double-width emoji in many terminals and break the layout.)
