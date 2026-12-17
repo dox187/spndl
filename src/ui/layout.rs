@@ -1,5 +1,5 @@
-//! The screen layout as a pure function (PLAN-layout2.md, "Lower-left
-//! arrangement", "l cycle", "Lyrics in the lower-left pane").
+//! The screen layout as a pure function (PLAN-layout2.md, "Round 3", "l
+//! cycle", "Lyrics in the lower-left pane").
 //!
 //! [`plan`] maps a [`LayoutInput`] (the main area, i.e. the terminal minus
 //! the status line, plus the display settings) to a [`LayoutPlan`]: one
@@ -30,8 +30,7 @@
 //! - `tracks` is `None` only when the lyrics take the whole right column
 //!   (`LyricsMode::Full`, right placement).
 //! - `empty` is the bordered pane when the lower-left pane has nothing to
-//!   show, and also the rows left over below a stacked cover + VU (if at
-//!   least three: a border and one row).
+//!   show.
 
 use ratatui::layout::Rect;
 
@@ -41,19 +40,20 @@ use crate::ui::viz::{VizKind, VU_HEIGHT};
 /// Rows of the now-playing box (borders included).
 pub const NOW_PLAYING_HEIGHT: u16 = 8;
 
-/// Least width the visualizer needs to stay beside the cover box.
+/// Largest share of the lower-left pane (of its width side by side, of its
+/// height stacked) the cover box may take next to a visualizer other than
+/// VU: the visualizer always keeps the rest.
+pub const COVER_MAX_SHARE: f64 = 0.5;
+
+/// Least width (borders included) the visualizer needs beside the cover box.
 pub const MIN_VIZ_WIDTH: u16 = 20;
 
-/// Least height (borders included) the visualizer keeps under a stacked
+/// Least height (borders included) the visualizer needs under a stacked
 /// cover box (other than VU, which uses [`VU_HEIGHT`]).
-pub const MIN_VIZ_HEIGHT: u16 = 8;
+pub const MIN_VIZ_HEIGHT: u16 = 6;
 
 /// Least number of lyrics text rows (inside the border) for `Split`.
 pub const MIN_SPLIT_LYRICS_ROWS: u16 = 7;
-
-/// Least height of the empty pane under a stacked cover + VU: a border and
-/// one row. Fewer left-over rows stay blank rather than drawing a bare line.
-const MIN_EMPTY_HEIGHT: u16 = 3;
 
 /// Everything the layout depends on.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -92,8 +92,7 @@ pub struct LayoutPlan {
     /// The cover box (static picture or spinning disc, by `CoverView`).
     pub cover: Option<Rect>,
     pub visualizer: Option<Rect>,
-    /// An empty bordered pane (lower-left pane with nothing to show, or the
-    /// rows left over below a stacked cover + VU).
+    /// An empty bordered pane (lower-left pane with nothing to show).
     pub empty: Option<Rect>,
 }
 
@@ -113,16 +112,17 @@ pub fn effective_ratio(cell_ratio: f64) -> f64 {
     }
 }
 
-/// Whether the lower-left pane gets a cover box: the cover is on and the
-/// visualizer is not the cover disc, which already shows the picture.
-pub fn cover_box_shown(cover: CoverView, viz: VizKind) -> bool {
-    cover.is_on() && viz != VizKind::CoverDisc
+/// Whether the lower-left pane gets a cover box: whenever the cover is on,
+/// whatever the visualizer (the cover disc visualizer included: c and v are
+/// independent).
+pub fn cover_box_shown(cover: CoverView) -> bool {
+    cover.is_on()
 }
 
 /// Whether lyrics that are on go to the lower-left pane: it would otherwise
 /// be empty (no cover box, visualizer off).
 pub fn lyrics_in_lower(cover: CoverView, viz: VizKind) -> bool {
-    !cover_box_shown(cover, viz) && viz == VizKind::Off
+    !cover_box_shown(cover) && viz == VizKind::Off
 }
 
 /// Width of the right column. `lyrics_right`: lyrics are shown in it (split
@@ -207,7 +207,7 @@ pub fn plan(input: &LayoutInput) -> LayoutPlan {
     }
     let (cover, visualizer, empty) = lower_pane(
         lower,
-        cover_box_shown(input.cover, input.viz),
+        cover_box_shown(input.cover),
         input.viz,
         effective_ratio(input.cell_ratio),
     );
@@ -218,14 +218,21 @@ pub fn plan(input: &LayoutInput) -> LayoutPlan {
 }
 
 /// The lower-left pane split into (cover box, visualizer, empty pane), per
-/// the plan's "Lower-left arrangement" (A = cover box, B = visualizer):
-/// - A + VU: always stacked. A is the largest pixel-square box that leaves
-///   [`VU_HEIGHT`] rows under it, at the pane's top left; the VU strip is as
-///   wide as A, directly below it. Rows left over below go to `empty`.
-/// - A + another B: side by side if the full-height square leaves at least
-///   [`MIN_VIZ_WIDTH`] columns; otherwise A is a square limited by the pane
-///   width and by (pane height − [`MIN_VIZ_HEIGHT`]), and B gets the rows
-///   below it at the full pane width.
+/// PLAN-layout2.md "Round 3" (A = cover box, B = visualizer):
+/// - A + VU: stacked. A is the largest pixel-square box that fits the pane
+///   width and (pane height − [`VU_HEIGHT`]), centred horizontally; the VU
+///   strip is directly under it at the full pane width. The stack is centred
+///   vertically when rows are left over.
+/// - A + another B: B always gets at least half the pane. Side by side, A
+///   is the largest pixel-square in a column of at most
+///   [`COVER_MAX_SHARE`] of the pane width, centred vertically, and B gets
+///   every other column at full height; stacked, A is the largest
+///   pixel-square in a band of at most [`COVER_MAX_SHARE`] of the pane
+///   height, centred horizontally, and B gets every other row at full
+///   width. The orientation with the bigger A wins (a tie goes side by
+///   side). An orientation that leaves B fewer than [`MIN_VIZ_WIDTH`]
+///   columns / [`MIN_VIZ_HEIGHT`] rows is not used; with neither usable,
+///   A is shown alone (tiny panes).
 /// - Only A: a square, centred. Only B: the whole pane. Neither: `empty`.
 ///
 /// A cover box that would have no inner row is dropped (tiny panes).
@@ -244,12 +251,8 @@ fn lower_pane(
         };
     }
     if !viz_on {
-        return match square(pane.width, pane.height, ratio) {
-            Some((w, h)) => {
-                let x = pane.x + (pane.width - w) / 2;
-                let y = pane.y + (pane.height - h) / 2;
-                (Some(Rect::new(x, y, w, h)), None, None)
-            }
+        return match centred_square(pane, ratio) {
+            Some(c) => (Some(c), None, None),
             None => (None, None, Some(pane)),
         };
     }
@@ -258,32 +261,52 @@ fn lower_pane(
         let Some((w, h)) = square(pane.width, pane.height.saturating_sub(VU_HEIGHT), ratio) else {
             return (None, Some(pane), None);
         };
-        let cover = Rect::new(pane.x, pane.y, w, h);
-        let vu = Rect::new(pane.x, cover.bottom(), w, VU_HEIGHT);
-        let rest = pane.bottom() - vu.bottom();
-        let empty =
-            (rest >= MIN_EMPTY_HEIGHT).then(|| Rect::new(pane.x, vu.bottom(), pane.width, rest));
-        return (Some(cover), Some(vu), empty);
+        let top = pane.y + (pane.height - h - VU_HEIGHT) / 2;
+        let cover = Rect::new(pane.x + (pane.width - w) / 2, top, w, h);
+        let vu = Rect::new(pane.x, cover.bottom(), pane.width, VU_HEIGHT);
+        return (Some(cover), Some(vu), None);
     }
 
-    // Side by side: the square at the pane's full height.
-    let full_w = inner_width(pane.height.saturating_sub(2), ratio).saturating_add(2);
-    if pane.height > 2 && u32::from(pane.width) >= u32::from(full_w) + u32::from(MIN_VIZ_WIDTH) {
-        let cover = Rect::new(pane.x, pane.y, full_w, pane.height);
-        let viz = Rect::new(cover.right(), pane.y, pane.width - full_w, pane.height);
-        return (Some(cover), Some(viz), None);
-    }
-    // Stacked: the visualizer keeps at least MIN_VIZ_HEIGHT rows below.
-    let Some((w, h)) = square(
-        pane.width,
-        pane.height.saturating_sub(MIN_VIZ_HEIGHT),
-        ratio,
-    ) else {
-        return (None, Some(pane), None);
+    // Side by side: the cover in a column of at most half the pane width.
+    let side = square(share(pane.width), pane.height, ratio)
+        .filter(|&(w, _)| pane.width - w >= MIN_VIZ_WIDTH)
+        .map(|(w, h)| {
+            let cover = Rect::new(pane.x, pane.y + (pane.height - h) / 2, w, h);
+            let viz = Rect::new(pane.x + w, pane.y, pane.width - w, pane.height);
+            (cover, viz)
+        });
+    // Stacked: the cover in a band of at most half the pane height.
+    let stacked = square(pane.width, share(pane.height), ratio)
+        .filter(|&(_, h)| pane.height - h >= MIN_VIZ_HEIGHT)
+        .map(|(w, h)| {
+            let cover = Rect::new(pane.x + (pane.width - w) / 2, pane.y, w, h);
+            let viz = Rect::new(pane.x, pane.y + h, pane.width, pane.height - h);
+            (cover, viz)
+        });
+    let pick = match (side, stacked) {
+        (Some(a), Some(b)) => Some(if b.0.height > a.0.height { b } else { a }),
+        (a, b) => a.or(b),
     };
-    let cover = Rect::new(pane.x, pane.y, w, h);
-    let viz = Rect::new(pane.x, cover.bottom(), pane.width, pane.height - h);
-    (Some(cover), Some(viz), None)
+    match pick {
+        Some((cover, viz)) => (Some(cover), Some(viz), None),
+        None => match centred_square(pane, ratio) {
+            Some(c) => (Some(c), None, None),
+            None => (None, Some(pane), None),
+        },
+    }
+}
+
+/// [`COVER_MAX_SHARE`] of `len` cells, rounded down.
+fn share(len: u16) -> u16 {
+    (f64::from(len) * COVER_MAX_SHARE).floor() as u16
+}
+
+/// The largest pixel-square box centred in `pane`, if it has an inner row.
+fn centred_square(pane: Rect, ratio: f64) -> Option<Rect> {
+    let (w, h) = square(pane.width, pane.height, ratio)?;
+    let x = pane.x + (pane.width - w) / 2;
+    let y = pane.y + (pane.height - h) / 2;
+    Some(Rect::new(x, y, w, h))
 }
 
 /// Inner width of a pixel-square box `inner_h` rows tall.
@@ -349,19 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_disc_hides_the_cover_box() {
-        assert!(!cover_box_shown(CoverView::Static, VizKind::CoverDisc));
-        assert!(!cover_box_shown(CoverView::Off, VizKind::Spectrum));
-        for kind in [
-            VizKind::Spectrum,
-            VizKind::Vu,
-            VizKind::Scope,
-            VizKind::Discman,
-            VizKind::Off,
-        ] {
-            assert!(cover_box_shown(CoverView::Static, kind), "{kind:?}");
-            assert!(cover_box_shown(CoverView::Spin, kind), "{kind:?}");
-        }
+    fn the_cover_box_follows_the_cover_setting_only() {
+        assert!(cover_box_shown(CoverView::Static));
+        assert!(cover_box_shown(CoverView::Spin));
+        assert!(!cover_box_shown(CoverView::Off));
     }
 
     #[test]
@@ -448,7 +462,7 @@ mod tests {
         }
         // Panes shown exactly as the settings say (the test sizes are big
         // enough for every pane).
-        let a = cover_box_shown(input.cover, input.viz);
+        let a = cover_box_shown(input.cover);
         let b = input.viz != VizKind::Off;
         assert_eq!(p.cover.is_some(), a, "{ctx}");
         assert_eq!(p.visualizer.is_some(), b, "{ctx}");
@@ -475,15 +489,55 @@ mod tests {
         }
         assert_eq!(p.now_playing.height, NOW_PLAYING_HEIGHT, "{ctx}");
         assert_eq!(p.now_playing.width, input.area.width - right_w, "{ctx}");
-        // VU directly under the cover, as wide as it, left-aligned.
-        if let (Some(c), Some(v), VizKind::Vu) = (p.cover, p.visualizer, input.viz) {
-            assert_eq!(
-                (v.x, v.y, v.width, v.height),
-                (c.x, c.bottom(), c.width, VU_HEIGHT),
-                "{ctx}"
-            );
+        let pane = lower_rect(input, &p);
+        match (p.cover, p.visualizer) {
+            // VU: a full-width strip directly under a horizontally centred
+            // cover, the stack centred vertically.
+            (Some(c), Some(v)) if input.viz == VizKind::Vu => {
+                assert_eq!(
+                    (v.x, v.y, v.width, v.height),
+                    (pane.x, c.bottom(), pane.width, VU_HEIGHT),
+                    "{ctx}"
+                );
+                let (dl, dr) = (c.x - pane.x, pane.right() - c.right());
+                assert!(dl.abs_diff(dr) <= 1, "{ctx}: cover {c:?} not centred");
+                let (dt, db) = (c.y - pane.y, pane.bottom() - v.bottom());
+                assert!(dt.abs_diff(db) <= 1, "{ctx}: stack not centred");
+                assert_eq!(p.empty, None, "{ctx}");
+            }
+            // Any other visualizer keeps at least half the pane.
+            (Some(c), Some(v)) => {
+                if v.y == pane.y {
+                    assert_eq!((v.x, v.right()), (c.right(), pane.right()), "{ctx}");
+                    assert_eq!(v.height, pane.height, "{ctx}");
+                    assert!(v.width * 2 >= pane.width, "{ctx}: {v:?} in {pane:?}");
+                    assert!(v.width >= MIN_VIZ_WIDTH, "{ctx}");
+                } else {
+                    assert_eq!((v.y, v.bottom()), (c.bottom(), pane.bottom()), "{ctx}");
+                    assert_eq!(v.width, pane.width, "{ctx}");
+                    assert!(v.height * 2 >= pane.height, "{ctx}: {v:?} in {pane:?}");
+                    assert!(v.height >= MIN_VIZ_HEIGHT, "{ctx}");
+                }
+            }
+            _ => {}
         }
         p
+    }
+
+    /// The lower-left pane of a plan: the left column under now-playing.
+    fn lower_rect(input: &LayoutInput, p: &LayoutPlan) -> Rect {
+        let a = input.area;
+        Rect::new(
+            a.x,
+            a.y + NOW_PLAYING_HEIGHT,
+            p.now_playing.width,
+            a.height - NOW_PLAYING_HEIGHT,
+        )
+    }
+
+    fn with_ratio(mut i: LayoutInput, ratio: f64) -> LayoutInput {
+        i.cell_ratio = ratio;
+        i
     }
 
     #[test]
@@ -557,25 +611,24 @@ mod tests {
     }
 
     #[test]
-    fn vu_is_always_stacked_under_the_cover() {
+    fn vu_strip_is_full_width_under_a_centred_cover() {
         for (w, h) in SIZES {
             for ratio in RATIOS {
-                let mut i = input(w, h, LyricsMode::Off, CoverView::Spin, VizKind::Vu);
-                i.cell_ratio = ratio;
+                let i = with_ratio(
+                    input(w, h, LyricsMode::Off, CoverView::Spin, VizKind::Vu),
+                    ratio,
+                );
                 let p = check(&i);
+                let pane = lower_rect(&i, &p);
                 let c = p.cover.unwrap();
-                let pane_h = h - 1 - NOW_PLAYING_HEIGHT;
-                assert_eq!(c.y, NOW_PLAYING_HEIGHT);
-                assert_eq!(c.x, 0);
                 // Largest square: limited by the height left over the VU,
                 // or by the pane width.
                 assert!(
-                    c.height + VU_HEIGHT == pane_h || c.width + 3 > p.now_playing.width,
-                    "{c:?} at {w}x{h}"
+                    c.height + VU_HEIGHT == pane.height || c.width + 3 > pane.width,
+                    "{c:?} in {pane:?}"
                 );
-                // Left-over rows below go to the empty pane.
-                let below = pane_h - c.height - VU_HEIGHT;
-                assert_eq!(p.empty.is_some(), below >= MIN_EMPTY_HEIGHT);
+                assert_eq!(p.visualizer.unwrap().width, pane.width);
+                assert_eq!(p.empty, None);
             }
         }
     }
@@ -583,22 +636,18 @@ mod tests {
     #[test]
     fn exact_layout_at_80x24() {
         // Pane: 46 × 15. Cover + VU: 10-row square (8 inner rows × 2 = 16
-        // columns), VU strip below.
-        let p = check(&input(
-            80,
-            24,
-            LyricsMode::Off,
-            CoverView::Static,
-            VizKind::Vu,
-        ));
+        // columns) centred, the VU strip below it at the full pane width.
+        let i = input(80, 24, LyricsMode::Off, CoverView::Static, VizKind::Vu);
+        let p = check(&i);
         assert_eq!(p.now_playing, Rect::new(0, 0, 46, 8));
         assert_eq!(p.tracks, Some(Rect::new(46, 0, 34, 23)));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 18, 10)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 18, 18, 5)));
+        assert_eq!(p.cover, Some(Rect::new(14, 8, 18, 10)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 18, 46, 5)));
         assert_eq!(p.empty, None);
 
-        // Spectrum: the full-height square is 28 wide, leaving 18 < 20, so
-        // stacked: the cover gets 15 - 8 = 7 rows, the spectrum the rest.
+        // Spectrum: a 23-column cover column holds a 22 × 12 cover (stacked
+        // would only give 7 rows), centred vertically; the spectrum gets the
+        // other 24 columns, more than half.
         let p = check(&input(
             80,
             24,
@@ -606,42 +655,87 @@ mod tests {
             CoverView::Static,
             VizKind::Spectrum,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 12, 7)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 15, 46, 8)));
+        assert_eq!(p.cover, Some(Rect::new(0, 9, 22, 12)));
+        assert_eq!(p.visualizer, Some(Rect::new(22, 8, 24, 15)));
+
+        // Ratio 2.3: 19 inner columns over 8 rows for the VU stack; 21 × 9
+        // inner beside the spectrum.
+        let p = check(&with_ratio(i, 2.3));
+        assert_eq!(p.cover, Some(Rect::new(13, 8, 20, 10)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 18, 46, 5)));
+        let p = check(&with_ratio(
+            input(
+                80,
+                24,
+                LyricsMode::Off,
+                CoverView::Static,
+                VizKind::Spectrum,
+            ),
+            2.3,
+        ));
+        assert_eq!(p.cover, Some(Rect::new(0, 10, 23, 11)));
+        assert_eq!(p.visualizer, Some(Rect::new(23, 8, 23, 15)));
     }
 
     #[test]
     fn exact_layout_at_120x40() {
-        // Pane: 86 × 31. Spectrum beside the full-height square: 29 inner
-        // rows × 2 = 58 + 2 = 60 columns, 26 left for the visualizer.
-        let p = check(&input(
-            120,
-            40,
-            LyricsMode::Off,
-            CoverView::Static,
-            VizKind::Spectrum,
-        ));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 60, 31)));
-        assert_eq!(p.visualizer, Some(Rect::new(60, 8, 26, 31)));
-        // At ratio 2.3: round(29 × 2.3) = 67 + 2 = 69; 17 < 20 → stacked,
-        // cover limited by 31 - 8 = 23 rows (21 inner, 48 columns + 2).
-        let mut i = input(
+        // Pane: 86 × 31. The cover column is 43 wide: 20 inner rows × 2 =
+        // 40 columns (+ borders), centred vertically; the spectrum gets 44.
+        let i = input(
             120,
             40,
             LyricsMode::Off,
             CoverView::Static,
             VizKind::Spectrum,
         );
-        i.cell_ratio = 2.3;
         let p = check(&i);
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 50, 23)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 31, 86, 8)));
+        assert_eq!(p.cover, Some(Rect::new(0, 12, 42, 22)));
+        assert_eq!(p.visualizer, Some(Rect::new(42, 8, 44, 31)));
+        // Ratio 2.3: 17 inner rows, round(17 × 2.3) = 39 columns.
+        let p = check(&with_ratio(i, 2.3));
+        assert_eq!(p.cover, Some(Rect::new(0, 14, 41, 19)));
+        assert_eq!(p.visualizer, Some(Rect::new(41, 8, 45, 31)));
     }
 
     #[test]
-    fn tall_narrow_window_stacks_and_leaves_empty_rows() {
-        // 90 × 55: pane 56 × 46. The cover is limited by the width: 54
-        // inner columns / 2 = 27 rows.
+    fn acceptance_140x45_lyrics_split_puts_the_spectrum_beside() {
+        for ratio in RATIOS {
+            let i = with_ratio(
+                input(
+                    140,
+                    45,
+                    LyricsMode::Split,
+                    CoverView::Static,
+                    VizKind::Spectrum,
+                ),
+                ratio,
+            );
+            let p = check(&i);
+            let pane = lower_rect(&i, &p);
+            assert_eq!(pane, Rect::new(0, 8, 84, 36));
+            let (c, v) = (p.cover.unwrap(), p.visualizer.unwrap());
+            // Side by side, the cover at most half, the spectrum the rest.
+            assert_eq!(v.y, pane.y);
+            assert_eq!(v.height, pane.height);
+            assert!(c.width <= pane.width / 2, "{c:?}");
+            assert!(v.width >= pane.width / 2, "{v:?}");
+            assert_eq!(c.width + v.width, pane.width);
+        }
+        let p = check(&input(
+            140,
+            45,
+            LyricsMode::Split,
+            CoverView::Static,
+            VizKind::Spectrum,
+        ));
+        assert_eq!(p.cover, Some(Rect::new(0, 15, 42, 22)));
+        assert_eq!(p.visualizer, Some(Rect::new(42, 8, 42, 36)));
+    }
+
+    #[test]
+    fn tall_narrow_window_stacks() {
+        // 90 × 55: pane 56 × 46. Cover + VU: limited by the width (54
+        // inner columns / 2 = 27 rows); the 34-row stack is centred.
         let p = check(&input(
             90,
             55,
@@ -649,20 +743,21 @@ mod tests {
             CoverView::Static,
             VizKind::Vu,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 56, 29)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 37, 56, 5)));
-        assert_eq!(p.empty, Some(Rect::new(0, 42, 56, 12)));
-        // Another visualizer gets every row under the cover.
-        let p = check(&input(
-            90,
-            55,
-            LyricsMode::Off,
-            CoverView::Static,
-            VizKind::Scope,
-        ));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 56, 29)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 37, 56, 17)));
+        assert_eq!(p.cover, Some(Rect::new(0, 14, 56, 29)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 43, 56, 5)));
         assert_eq!(p.empty, None);
+        // Another visualizer: the cover band is at most 23 rows (21 inner
+        // × 2 = 42 columns, centred); the scope gets the other 23 rows at
+        // the full width.
+        let i = input(90, 55, LyricsMode::Off, CoverView::Static, VizKind::Scope);
+        let p = check(&i);
+        assert_eq!(p.cover, Some(Rect::new(6, 8, 44, 23)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 31, 56, 23)));
+        assert_eq!(p.empty, None);
+        // Ratio 2.3: round(21 × 2.3) = 48 columns.
+        let p = check(&with_ratio(i, 2.3));
+        assert_eq!(p.cover, Some(Rect::new(3, 8, 50, 23)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 31, 56, 23)));
     }
 
     #[test]
@@ -677,7 +772,8 @@ mod tests {
         ));
         assert_eq!(p.cover, Some(Rect::new(0, 8, 40, 21)));
         assert_eq!(p.visualizer, Some(Rect::new(40, 8, 126, 21)));
-        // VU stays under it: 16 rows (14 inner → 28 columns).
+        // VU: a 16-row cover (14 inner → 28 columns) centred, the strip
+        // under it across the whole pane.
         let p = check(&input(
             200,
             30,
@@ -685,9 +781,57 @@ mod tests {
             CoverView::Static,
             VizKind::Vu,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 8, 30, 16)));
-        assert_eq!(p.visualizer, Some(Rect::new(0, 24, 30, 5)));
+        assert_eq!(p.cover, Some(Rect::new(68, 8, 30, 16)));
+        assert_eq!(p.visualizer, Some(Rect::new(0, 24, 166, 5)));
         assert_eq!(p.empty, None);
+    }
+
+    #[test]
+    fn tiny_pane_shows_the_cover_alone() {
+        // 30 × 10: beside leaves 16 columns, stacked leaves 5 rows.
+        let pane = Rect::new(0, 0, 30, 10);
+        let (c, v, e) = lower_pane(pane, true, VizKind::Spectrum, 2.0);
+        assert_eq!(c, Some(Rect::new(6, 0, 18, 10)));
+        assert_eq!((v, e), (None, None));
+        // One more row: stacked gives the visualizer its 6 rows.
+        let pane = Rect::new(0, 0, 30, 11);
+        let (c, v, _) = lower_pane(pane, true, VizKind::Spectrum, 2.0);
+        assert_eq!(c, Some(Rect::new(11, 0, 8, 5)));
+        assert_eq!(v, Some(Rect::new(0, 5, 30, 6)));
+    }
+
+    #[test]
+    fn visualizer_keeps_half_of_any_pane() {
+        for w in 1..=120u16 {
+            for h in 1..=60u16 {
+                for ratio in RATIOS {
+                    let pane = Rect::new(2, 3, w, h);
+                    for viz in [VizKind::Spectrum, VizKind::CoverDisc, VizKind::Vu] {
+                        let (c, v, e) = lower_pane(pane, true, viz, ratio);
+                        let all: Vec<Rect> = [c, v, e].into_iter().flatten().collect();
+                        for (k, r) in all.iter().enumerate() {
+                            assert_eq!(r.intersection(pane), *r, "{pane:?} {viz:?}");
+                            for o in &all[k + 1..] {
+                                assert!(!r.intersects(*o), "{pane:?} {viz:?}");
+                            }
+                        }
+                        if let Some(c) = c {
+                            assert_pixel_square(c, ratio, &format!("{pane:?}"));
+                        }
+                        if let (Some(c), Some(v), false) = (c, v, viz == VizKind::Vu) {
+                            let beside = v.y == pane.y && v.height == pane.height;
+                            if beside {
+                                assert!(v.width * 2 >= w && v.width >= MIN_VIZ_WIDTH);
+                                assert_eq!(c.right(), v.x);
+                            } else {
+                                assert!(v.height * 2 >= h && v.height >= MIN_VIZ_HEIGHT);
+                                assert_eq!(c.bottom(), v.y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -748,7 +892,8 @@ mod tests {
     }
 
     #[test]
-    fn cover_disc_with_static_cover_hides_the_box() {
+    fn static_cover_and_cover_disc_are_both_shown() {
+        // Laid out like any other visualizer beside the cover.
         let p = check(&input(
             120,
             40,
@@ -756,8 +901,8 @@ mod tests {
             CoverView::Static,
             VizKind::CoverDisc,
         ));
-        assert_eq!(p.cover, None);
-        assert_eq!(p.visualizer, Some(Rect::new(0, 8, 86, 31)));
+        assert_eq!(p.cover, Some(Rect::new(0, 12, 42, 22)));
+        assert_eq!(p.visualizer, Some(Rect::new(42, 8, 44, 31)));
     }
 
     #[test]

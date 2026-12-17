@@ -48,7 +48,8 @@ you need read access to the drive (usually the
 - **Visualizers** (cycle with `v`): spectrum analyzer with peak-hold, compact
   stereo VU meters, oscilloscope, an ASCII Discman with a spinning CD, the
   **cover disc** (the album cover cut into a CD, with a centre hole, a hub
-  ring and a highlight that stays put, spinning in the lower-left pane), and
+  ring and a highlight that stays put, spinning in its half of the lower-left
+  pane), and
   **off**. See "Layout" and "Cover disc visualizer" below.
 - **Themes** (cycle with `t`): Hi-Fi Phosphor, Amber CRT, Vaporwave, Nord,
   Dracula — plus your own (see below).
@@ -68,7 +69,7 @@ you need read access to the drive (usually the
   supports them and with quarter-block, half-block (`▀`, two true-colour
   pixels per cell), braille or ASCII cells elsewhere (`auto` picks half
   blocks there, also under tmux); also the `mpris:artUrl` for desktop
-  widgets. `c` steps it static picture → spinning disc → off, `A` switches
+  widgets. `c` steps it static picture → spinning disc → off, `C` (shift+c) switches
   renderer.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
@@ -111,7 +112,7 @@ you need read access to the drive (usually the
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` (or `=` / `_`) | volume | `q` | quit |
 | `u` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `c` | cover: static / spin / off | `A` | next cover / cover disc renderer (kitty / quarterblock / halfblock / braille / ascii) |
+| `c` | cover: static / spin / off | `C` | next cover / cover disc renderer (kitty / quarterblock / halfblock / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
 | `l` | lyrics: off / split (under the tracks) / full | `[` / `]` | lyrics earlier / later by 0.25 s |
 | `Tab` | focus tracks ⇄ lyrics (both shown) | `PgUp` / `PgDn` | page the focused pane |
@@ -144,10 +145,12 @@ cargo test                # TOC math, MusicBrainz disc-ID spec vector, etc.
 creates it at first start with every key at its default and a comment per
 key, and never replaces an existing file. From then on it follows the
 interface: theme (`t`), volume (`+` / `-`, also via MPRIS), visualizer (`v`),
-shuffle (`s`), repeat (`r`), lyrics (`l`), cover (`c`) and cover_renderer (`A`)
+shuffle (`s`), repeat (`r`), lyrics (`l`), cover (`c`) and cover_renderer (`C`)
 are written back once a second when they change, and on quit. Only the
 changed keys are touched; your comments, key order and any keys spndl does not
-know are kept, and the file is read again before each write, so edits made
+know are kept (a comment spndl itself generated in an older version is
+refreshed when it writes that key, one you wrote is left alone), and the file
+is read again before each write, so edits made
 while spndl runs survive. A file that does not parse is
 never overwritten; the status line says so instead. `-d` on the command line is
 a one-off and is never saved. Every field is optional:
@@ -164,7 +167,7 @@ shuffle = false         # s
 repeat = "off"          # r: off | track | disc
 lyrics = "off"          # l: off | split | full; lookups only while shown
 cover = "static"        # c: static | spin | off; off also means nothing is downloaded
-cover_renderer = "auto" # A: auto | kitty | quarterblock | halfblock | braille | ascii
+cover_renderer = "auto" # C: auto | kitty | quarterblock | halfblock | braille | ascii
 lyrics_offset_ms = 0    # global lyrics sync offset; positive = lyrics earlier
 ```
 
@@ -190,18 +193,27 @@ track starts and seeks take several seconds.
 The left column holds the now-playing box and, below it, the lower-left pane;
 the right column holds the track list and the lyrics.
 
-- **Cover and visualizer:** side by side when the pane is wide enough (the
-  visualizer needs 20 columns next to the square cover); otherwise the
-  visualizer goes below the cover (it needs 8 rows).
-- **Cover and VU:** the VU is always a compact strip (L, R and the dB scale on
-  adjacent rows) directly under the cover, as wide as the cover.
+- **Cover and VU:** stacked. The cover is the largest square that fits the
+  pane width and the pane height minus the VU strip, centred; the compact VU
+  strip (L, R and the dB scale on adjacent rows) sits directly under it and
+  uses the full pane width. If the cover is width-limited, the stack is
+  centred vertically.
+- **Cover and any other visualizer** (spectrum, scope, discman, cover disc):
+  the visualizer always gets at least half of the pane. Side by side, the
+  cover column is at most half the width; stacked, the cover band is at most
+  half the height; the cover is the largest square in its column or band.
+  The orientation with the bigger cover wins (side by side on a tie). In a
+  tiny pane where the visualizer would get under 20 columns or 6 rows either
+  way, only the cover is shown.
 - **Only the cover** (`v` off): the cover takes the whole pane, as a centred
   square. **Only the visualizer** (`c` off): the visualizer takes the pane.
 - **Neither:** the lyrics move to the lower-left pane if they are on (the
   right column then shows the full track list), otherwise the pane is empty.
-- In spin mode (`c` → spin) the cover box shows the album cover spinning as a
-  CD; the Discman and cover disc visualizers are skipped by `v` then. If one
-  of them was showing, the visualizer moves on to spectrum.
+- `c` (cover) and `v` (visualizer) are independent. The one link: in spin
+  mode (`c` → spin) the cover box shows the album cover spinning as a CD, so
+  `v` skips the Discman and cover disc visualizers, and if one of them was
+  showing when `c` switched to spin, the visualizer moves on to the next
+  allowed one.
 
 ## Lyrics
 
@@ -258,15 +270,17 @@ disc, subject to `lyrics` / `cover`.
 The coverdisc entry of the `v` cycle (`visualizer = "coverdisc"`, just before
 `off`) shows the album cover as a spinning CD: the cover's centre square, cut
 to a circle with a centre hole in a real CD's proportion and a plain hub ring
-around it. While it is active the separate cover box is hidden and the disc
-takes the whole lower-left pane. With the cover in spin mode (`c`) the cover
+around it. `c` and `v` are independent: with a static cover the cover box and the
+cover disc are both shown, laid out like the cover and any other visualizer
+(see "Layout"). The one link: with the cover in spin mode (`c`) the cover
 box itself spins and this visualizer is skipped. It turns half a revolution
 per second while the track plays, eases to a stop on pause or stop, and eases
 back up when playback resumes.
-Without a cover (none found, still loading, or `c` turned the cover off) the
+Without a cover picture (none found, still loading, or `c` turned the cover
+off) the
 drawn Discman-style disc spins in its place.
 
-`A` switches the renderer for the cover and the cover disc alike, in the
+`C` (shift+c) switches the renderer for the cover and the cover disc alike, in the
 order kitty → quarterblock → halfblock → braille → ascii. The quarter-block
 renderer picks, for every cell, the Block Elements glyph that fits the
 picture best: the full block, the four halves, the ten quadrant patterns or
@@ -275,7 +289,7 @@ foreground and background set to the mean colours of the two parts (the
 least-squares choice, luma-weighted). The shades `░▒▓` are not used: in
 24-bit colour a uniform mix is just another solid colour. It needs a font
 and terminal that draw quadrants and eighths cleanly, so `auto` never picks
-it; choose it with `A` or `cover_renderer = "quarterblock"`. Sextants and
+it; choose it with `C` or `cover_renderer = "quarterblock"`. Sextants and
 octants (Symbols for Legacy Computing) could give finer detail later.
 Quarter block, half block, braille and ASCII render each 3° step once and
 reuse it. In kitty mode up to 60
