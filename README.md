@@ -88,34 +88,15 @@ elsewhere.
 
 ## Ripping audio CDs
 
-Press `R` with an audio CD in the drive. The rip panel shows the album and
-the formats you can choose. Pick **FLAC tracks** with `↑` `↓` and press
-`enter`. Playback stops, and the panel shows the current track, a progress
-bar, the speed and the time left. Press `esc` twice to cancel. When the rip
-is done, any key closes the panel and the status line tells you where the
-files went.
+Press `R` with an audio CD in the drive, choose **FLAC tracks** and press
+`enter`.
 
-What you get:
+- **Format:** one lossless FLAC file per track, tagged from the disc's
+  metadata (needs `cdparanoia` and `flac`).
+- **Where:** `rip_dir` in the config (default `~/Discs`), one folder per album:
+  `Artist - Album/01 - Title.flac`.
 
-- One lossless FLAC file per audio track, read with `cdparanoia` (with full
-  error checking, so scratched discs are read carefully) and encoded with
-  `flac`.
-- A folder per album in `rip_dir` (default `~/Discs`), named
-  `Artist - Album`, with files named `01 - Title.flac`, `02 - Title.flac`
-  and so on. Slashes in names become dashes.
-- Tags from the disc's metadata: title, artist (per track on compilations),
-  album, album artist, track number and year.
-- Without metadata (an unknown disc, or no network) the folder is
-  `Unknown Artist - Audio CD <first 8 characters of the disc ID>` and the
-  files are `01 - Track 01.flac` and so on. If the metadata arrives while the
-  panel is open and the rip has not started yet, the rip uses it.
-
-Ripping the same disc again overwrites the files. The panel also offers a raw
-BIN/CUE copy of the disc. If `cdparanoia` or `flac` is missing, the entry is
-greyed out and names the package to install.
-
-spndl can also rip game and video discs (ISO, BIN/CUE, or a decrypted
-VIDEO_TS copy of a DVD movie): insert one and press `R`.
+Game and video discs can be ripped too (ISO, BIN/CUE, VIDEO_TS).
 
 ## Config
 
