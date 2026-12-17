@@ -1,6 +1,8 @@
-//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope, and an
-//! ASCII Discman-style portable player with a spinning CD in its window.
-//! All of them tap the same recent-sample buffer published by the player.
+//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope and an
+//! ASCII Discman-style portable player with a spinning CD in its window. All
+//! of them tap the same recent-sample buffer published by the player. No
+//! visualizer shows the cover; the spin angle kept in [`VizState`] is shared
+//! by the discman and the spinning cover (`c` spin mode, `ui::draw_cover`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,6 +15,7 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::Widget;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
+use unicode_width::UnicodeWidthStr;
 
 use crate::player::Shared;
 use crate::theme::Theme;
@@ -25,15 +28,50 @@ pub enum VizKind {
     Vu,
     Scope,
     Discman,
+    /// No visualizer: the lower-left pane goes to the cover box, the lyrics
+    /// or an empty pane (see `ui::layout`). Draws nothing.
+    Off,
 }
 
 impl VizKind {
+    /// The plain `v` cycle: spectrum → vu → scope → discman → off →
+    /// spectrum.
     pub fn next(self) -> Self {
         match self {
             VizKind::Spectrum => VizKind::Vu,
             VizKind::Vu => VizKind::Scope,
             VizKind::Scope => VizKind::Discman,
-            VizKind::Discman => VizKind::Spectrum,
+            VizKind::Discman => VizKind::Off,
+            VizKind::Off => VizKind::Spectrum,
+        }
+    }
+
+    /// A disc drawing that `cover = spin` makes redundant (the discman).
+    pub fn is_disc(self) -> bool {
+        self == VizKind::Discman
+    }
+
+    /// The `v` cycle, skipping the discman when `skip_discs` (cover = spin).
+    pub fn next_allowed(self, skip_discs: bool) -> Self {
+        let mut k = self.next();
+        while skip_discs && k.is_disc() {
+            k = k.next();
+        }
+        k
+    }
+
+    /// `self` if allowed, otherwise the next allowed visualizer in the cycle
+    /// (used when the cover switches to spin while the discman is active).
+    /// `Off` is skipped too, so a visualizer stays on screen.
+    pub fn allowed(self, skip_discs: bool) -> Self {
+        if skip_discs && self.is_disc() {
+            let mut k = self.next_allowed(true);
+            if k == VizKind::Off {
+                k = k.next_allowed(true);
+            }
+            k
+        } else {
+            self
         }
     }
 
@@ -43,28 +81,98 @@ impl VizKind {
             VizKind::Vu => "vu",
             VizKind::Scope => "scope",
             VizKind::Discman => "discman",
+            VizKind::Off => "off",
         }
     }
 
+    /// The kind for a config name, `None` for an unknown one. The removed
+    /// cover disc visualizer (`coverdisc`) is unknown too, so an old config
+    /// naming it starts with the default (see [`VizKind::from_config`]).
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "spectrum" => Some(VizKind::Spectrum),
             "vu" => Some(VizKind::Vu),
             "scope" => Some(VizKind::Scope),
             "disc" | "discman" | "cd" => Some(VizKind::Discman),
+            "off" | "none" => Some(VizKind::Off),
             _ => None,
         }
     }
+
+    /// The startup visualizer for the config value `s`: the named kind, or
+    /// the default (spectrum) for an unknown name, such as the removed
+    /// `coverdisc`.
+    pub fn from_config(s: &str) -> Self {
+        Self::from_name(s).unwrap_or(VizKind::Spectrum)
+    }
 }
+
+/// Outer height (borders included) of the compact VU strip: the L and R
+/// bars on adjacent rows plus the scale row. `ui::layout` sizes the strip
+/// under the cover box with it.
+pub const VU_HEIGHT: u16 = 5;
+
+/// Inner rows of the compact VU: L, R and the scale.
+const VU_INNER_ROWS: u16 = VU_HEIGHT - 2;
+
+/// Rows of the compact VU block inside `area` as `(l, r, scale)`: three
+/// adjacent rows, vertically centred. `None` when `area` is too short.
+fn vu_rows(area: Rect) -> Option<(u16, u16, u16)> {
+    if area.height < VU_INNER_ROWS {
+        return None;
+    }
+    let y0 = area.y + (area.height - VU_INNER_ROWS) / 2;
+    Some((y0, y0 + 1, y0 + 2))
+}
+
+/// dB marks of the VU scale (the bar spans -48..0 dB).
+const VU_SCALE_DB: [i32; 5] = [-48, -36, -24, -12, 0];
+
+/// Scale labels for a bar `bar_w` cells wide: `(x offset, text)`, centred
+/// on the mark and kept inside the bar; marks that would touch the previous
+/// label are dropped.
+fn vu_scale_labels(bar_w: u16) -> Vec<(u16, String)> {
+    let mut out: Vec<(u16, String)> = Vec::new();
+    if bar_w < 4 {
+        return out;
+    }
+    let mut next_free = 0u16;
+    for db in VU_SCALE_DB {
+        let text = db.to_string();
+        let len = text.len() as u16;
+        if len > bar_w {
+            continue;
+        }
+        let frac = (db + 48) as f32 / 48.0;
+        let at = (frac * (bar_w - 1) as f32).round() as u16;
+        let x = at.saturating_sub(len / 2).min(bar_w - len);
+        if x < next_free {
+            continue;
+        }
+        next_free = x + len + 1;
+        out.push((x, text));
+    }
+    out
+}
+
+/// Spin speed of every disc drawing at full speed, in turns per second
+/// (V4: one kitty frame of 60 per tick at 30 fps is half a turn per second).
+pub const SPIN_REVS_PER_SEC: f64 = 0.5;
+
+/// Time the spin takes to get from standing to full speed and back.
+pub const SPIN_EASE_SECS: f32 = 0.5;
 
 /// Facts the visualizer shows on the Discman LCD.
 #[derive(Clone, Copy)]
 pub struct NowInfo {
+    /// Actually playing: false while paused or stopped.
     pub playing: bool,
     pub paused: bool,
     pub track_no: Option<u8>,
     pub elapsed_secs: u64,
     pub volume: u8,
+    /// Cell height / width in pixels, for drawing round discs.
+    pub cell_ratio: f64,
 }
 
 pub struct VizState {
@@ -75,7 +183,10 @@ pub struct VizState {
     peaks: Vec<f32>,
     vu_level: [f32; 2],
     vu_peak: [f32; 2],
+    /// Spin angle in radians, `[0, TAU)`, clockwise on screen.
     angle: f64,
+    /// Eased spin speed, `0.0` (standing) ..= `1.0` (full speed).
+    spin: f32,
     samples: Vec<(f32, f32)>,
     last: Instant,
     dt: f32,
@@ -99,21 +210,54 @@ impl VizState {
             vu_level: [0.0; 2],
             vu_peak: [0.0; 2],
             angle: 0.0,
+            spin: 0.0,
             samples: Vec::with_capacity(4096),
             last: Instant::now(),
             dt: 0.0,
         }
     }
 
-    /// Copy the latest audio out of the player's tap; called once per frame.
-    pub fn update(&mut self, shared: &Shared) {
+    /// Copy the latest audio out of the player's tap and advance the spin;
+    /// called once per frame. `spinning` is true only while the track is
+    /// actually playing (not paused, not stopped).
+    pub fn update(&mut self, shared: &Shared, spinning: bool) {
         let now = Instant::now();
         self.dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
+        self.advance_spin(self.dt, spinning);
         if let Ok(v) = shared.viz.lock() {
             self.samples.clear();
             self.samples.extend(v.iter().copied());
         }
+    }
+
+    /// Ease the spin speed towards full (`spinning`) or standing over
+    /// [`SPIN_EASE_SECS`], then turn the angle by `dt` at that speed.
+    fn advance_spin(&mut self, dt: f32, spinning: bool) {
+        let step = if SPIN_EASE_SECS > 0.0 {
+            dt / SPIN_EASE_SECS
+        } else {
+            1.0
+        };
+        let target = if spinning { 1.0 } else { 0.0 };
+        self.spin = if self.spin < target {
+            (self.spin + step).min(target)
+        } else {
+            (self.spin - step).max(target)
+        };
+        let eased = smoothstep(self.spin) as f64;
+        self.angle = (self.angle + dt as f64 * std::f64::consts::TAU * SPIN_REVS_PER_SEC * eased)
+            .rem_euclid(std::f64::consts::TAU);
+    }
+
+    /// The shared spin angle in radians, `[0, TAU)`, clockwise on screen.
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    /// True while the disc turns at all (including the eased stop).
+    pub fn is_spinning(&self) -> bool {
+        self.spin > 0.0
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, info: NowInfo) {
@@ -125,6 +269,7 @@ impl VizState {
             VizKind::Vu => self.render_vu(area, buf, theme, info.playing),
             VizKind::Scope => self.render_scope(area, buf, theme),
             VizKind::Discman => self.render_discman(area, buf, theme, info),
+            VizKind::Off => {}
         }
     }
 
@@ -238,7 +383,10 @@ impl VizState {
         if bar_w < 4 {
             return;
         }
-        let rows = [area.y + area.height / 3, area.y + 2 * area.height / 3];
+        let Some((row_l, row_r, row_scale)) = vu_rows(area) else {
+            return;
+        };
+        let rows = [row_l, row_r];
         for (ch, label) in ["L", "R"].iter().enumerate() {
             let y = rows[ch];
             buf.set_string(
@@ -272,6 +420,9 @@ impl VizState {
                 "  -∞ ".into()
             };
             buf.set_string(bar_x + bar_w + 1, y, db, Style::new().fg(theme.dim));
+        }
+        for (x, text) in vu_scale_labels(bar_w) {
+            buf.set_string(bar_x + x, row_scale, text, Style::new().fg(theme.dim));
         }
     }
 
@@ -317,13 +468,10 @@ impl VizState {
     // -- Discman -----------------------------------------------------------
 
     fn render_discman(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, info: NowInfo) {
-        if info.playing {
-            // ~0.9 rev/s: fast enough to obviously spin, slow enough to track.
-            self.angle += self.dt as f64 * std::f64::consts::TAU * 0.9;
-        }
+        let spinning = self.is_spinning();
         if area.width < 30 || area.height < 11 {
             // Not enough room for the whole device: just the spinning disc.
-            draw_disc(buf, theme, area, self.angle, info.playing);
+            draw_disc(buf, theme, area, self.angle, spinning, info.cell_ratio);
             return;
         }
 
@@ -361,9 +509,16 @@ impl VizState {
 
         // Brand line.
         buf.set_string(bx + 2, by + 1, "SPNDL", accent);
-        buf.set_string(bx + 8, by + 1, "CD-P50 ／ スピンドル", dim);
+        // Measured in display cells: the katakana are double width. A narrow
+        // body drops them rather than letting the model name run into the badge.
         let dbb = "DBB◉";
-        buf.set_string(bx + bw - 2 - dbb.len() as u16, by + 1, dbb, dim);
+        let dbb_x = bx + bw - 2 - dbb.width() as u16;
+        let model = ["CD-P50 ／ スピンドル", "CD-P50"]
+            .into_iter()
+            .find(|m| bx + 8 + (m.width() as u16) < dbb_x)
+            .unwrap_or("");
+        buf.set_string(bx + 8, by + 1, model, dim);
+        buf.set_string(dbb_x, by + 1, dbb, dim);
 
         // LCD strip. (Geometric shapes only — U+23xx media symbols render as
         // double-width emoji in many terminals and break the layout.)
@@ -424,19 +579,46 @@ impl VizState {
             width: btn_x.saturating_sub(bx + 3),
             height: bh.saturating_sub(5),
         };
-        draw_disc(buf, theme, win, self.angle, info.playing);
+        draw_disc(buf, theme, win, self.angle, spinning, info.cell_ratio);
     }
 }
 
-/// Draw a spinning CD into `area`. Iridescent shimmer plus a bright sheen
-/// wedge that sweeps around while playing.
-pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64, playing: bool) {
+/// `3t² - 2t³` on `[0, 1]`: soft start and soft stop of the spin.
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Half-axes of the disc in cells for a pane of `area`: the disc is a circle
+/// in pixels, so its diameter is `min(width, height * cell_ratio)` pixel units
+/// (one unit = one cell width) and the vertical half-axis is that many units
+/// divided by the ratio again. Returns `(x_radius, y_radius)`.
+fn disc_radii(area: Rect, cell_ratio: f64) -> (f64, f64) {
+    let ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
+        cell_ratio
+    } else {
+        crate::ui::cover::DEFAULT_CELL_RATIO
+    };
+    let diameter = (area.width as f64).min(area.height as f64 * ratio);
+    let xr = diameter / 2.0;
+    (xr, xr / ratio)
+}
+
+/// Draw a spinning CD into `area`, always round in pixels (`cell_ratio` =
+/// cell height / width) and centred, whatever shape `area` has. Iridescent
+/// shimmer plus a bright sheen wedge that sweeps around while playing.
+pub(crate) fn draw_disc(
+    buf: &mut Buffer,
+    theme: &Theme,
+    area: Rect,
+    angle: f64,
+    playing: bool,
+    cell_ratio: f64,
+) {
     if area.width < 6 || area.height < 3 {
         return;
     }
-    let yr = (area.height as f64) / 2.0;
-    // Terminal cells are ~2x taller than wide.
-    let xr = (yr * 2.0).min(area.width as f64 / 2.0);
+    let (xr, yr) = disc_radii(area, cell_ratio);
     let cx = area.x as f64 + area.width as f64 / 2.0;
     let cy = area.y as f64 + area.height as f64 / 2.0;
 
@@ -487,6 +669,287 @@ pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64,
                 }
             };
             buf.set_string(x, y, sym, style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Painted extent of the disc in pixel units: (width, height * ratio).
+    fn painted_px(area: Rect, ratio: f64) -> (f64, f64) {
+        let mut buf = Buffer::empty(area);
+        let theme = crate::theme::builtins().remove(0);
+        draw_disc(&mut buf, &theme, area, 0.0, false, ratio);
+        let (mut x0, mut x1, mut y0, mut y1) = (u16::MAX, 0, u16::MAX, 0);
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if buf[(x, y)].symbol() != " " {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(x0 <= x1 && y0 <= y1, "nothing painted in {area:?}");
+        ((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64 * ratio)
+    }
+
+    #[test]
+    fn disc_is_round_in_narrow_tall_and_wide_short_panes() {
+        for ratio in [2.0, 2.3] {
+            for (w, h) in [(20u16, 40u16), (12, 30), (80, 10), (100, 14), (40, 20)] {
+                let area = Rect::new(3, 2, w, h);
+                let (pw, ph) = painted_px(area, ratio);
+                assert!(
+                    (pw - ph).abs() <= ratio + 1.0,
+                    "{w}x{h} @ {ratio}: {pw} px wide vs {ph} px high"
+                );
+                // Never stretched beyond the pane.
+                assert!(pw <= w as f64 && ph <= h as f64 * ratio + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn disc_radii_fit_the_limiting_side() {
+        // Narrow and tall: the width limits.
+        let (xr, yr) = disc_radii(Rect::new(0, 0, 20, 40), 2.0);
+        assert_eq!((xr, yr), (10.0, 5.0));
+        // Wide and short: the height limits.
+        let (xr, yr) = disc_radii(Rect::new(0, 0, 100, 10), 2.0);
+        assert_eq!((xr, yr), (10.0, 5.0));
+        // A bad ratio falls back to the default.
+        assert_eq!(disc_radii(Rect::new(0, 0, 20, 40), f64::NAN), (10.0, 5.0));
+    }
+
+    #[test]
+    fn cycle_and_names() {
+        assert_eq!(VizKind::Discman.next(), VizKind::Off);
+        assert_eq!(VizKind::Off.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::from_name("off"), Some(VizKind::Off));
+        assert_eq!(VizKind::Scope.next_allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Spectrum);
+        assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
+        assert_eq!(VizKind::from_name("Discman"), Some(VizKind::Discman));
+        // The removed cover disc visualizer is an unknown name; the config
+        // falls back to the default for it.
+        for old in ["coverdisc", "cover-disc", "cover_disc", "CoverDisc"] {
+            assert_eq!(VizKind::from_name(old), None, "{old}");
+            assert_eq!(VizKind::from_config(old), VizKind::Spectrum, "{old}");
+        }
+        assert_eq!(VizKind::from_config("scope"), VizKind::Scope);
+        assert_eq!(VizKind::from_config("nonsense"), VizKind::Spectrum);
+        // Every kind is reached from Spectrum and comes back.
+        let mut k = VizKind::Spectrum;
+        let mut seen = Vec::new();
+        loop {
+            seen.push(k);
+            assert_eq!(VizKind::from_name(k.name()), Some(k));
+            k = k.next();
+            if k == VizKind::Spectrum {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn v_cycle_order_and_skip() {
+        use VizKind::*;
+        let order = [Spectrum, Vu, Scope, Discman, Off];
+        for (i, k) in order.iter().enumerate() {
+            assert_eq!(k.next(), order[(i + 1) % order.len()]);
+        }
+        // Skipping the disc jumps over the discman, never lands on it.
+        let skipped: Vec<VizKind> = {
+            let mut k = Spectrum;
+            let mut v = Vec::new();
+            for _ in 0..4 {
+                k = k.next_allowed(true);
+                v.push(k);
+            }
+            v
+        };
+        assert_eq!(skipped, vec![Vu, Scope, Off, Spectrum]);
+        for k in order {
+            assert!(!k.next_allowed(true).is_disc());
+            assert_eq!(k.next_allowed(false), k.next());
+        }
+        assert!(Discman.is_disc());
+        assert!(!Off.is_disc() && !Vu.is_disc());
+        // allowed(): untouched unless a disc kind is skipped.
+        for k in order {
+            assert_eq!(k.allowed(false), k);
+            if !k.is_disc() {
+                assert_eq!(k.allowed(true), k);
+            }
+        }
+        assert_eq!(Discman.allowed(true), Spectrum);
+        assert_eq!(Off.allowed(true), Off);
+        assert_eq!(Discman.allowed(false), Discman);
+        assert_eq!(VizKind::from_name("none"), Some(Off));
+        assert_eq!(VizKind::from_name("OFF"), Some(Off));
+    }
+
+    fn test_theme() -> Theme {
+        crate::theme::builtins().remove(0)
+    }
+
+    fn buf_text(buf: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn info() -> NowInfo {
+        NowInfo {
+            playing: true,
+            paused: false,
+            track_no: Some(1),
+            elapsed_secs: 0,
+            volume: 100,
+            cell_ratio: 2.0,
+        }
+    }
+
+    #[test]
+    fn off_draws_nothing() {
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Off);
+        v.samples = vec![(0.5, 0.5); 4096];
+        v.render(area, &mut buf, &test_theme(), info());
+        assert_eq!(buf, Buffer::empty(area));
+    }
+
+    #[test]
+    fn vu_height_is_borders_plus_three_rows() {
+        assert_eq!(VU_HEIGHT, 5);
+        assert_eq!(VU_INNER_ROWS, 3);
+        assert_eq!(vu_rows(Rect::new(2, 7, 30, 3)), Some((7, 8, 9)));
+        assert_eq!(vu_rows(Rect::new(2, 7, 30, 2)), None);
+    }
+
+    #[test]
+    fn vu_rows_are_adjacent_and_centred() {
+        for h in 3..=30u16 {
+            let area = Rect::new(0, 4, 30, h);
+            let (l, r, sc) = vu_rows(area).unwrap();
+            assert_eq!((r, sc), (l + 1, l + 2));
+            assert!(l >= area.y && sc < area.y + area.height);
+            // Equal margins, the odd row going below.
+            let top = l - area.y;
+            let bottom = area.y + area.height - 1 - sc;
+            assert!(bottom == top || bottom == top + 1, "h={h}");
+        }
+    }
+
+    #[test]
+    fn vu_scale_labels_fit_the_bar() {
+        assert!(vu_scale_labels(3).is_empty());
+        for w in 4..=80u16 {
+            let labels = vu_scale_labels(w);
+            assert!(!labels.is_empty(), "w={w}");
+            let mut end = 0;
+            for (x, t) in &labels {
+                assert!(*x >= end, "overlap at w={w}");
+                assert!(x + t.len() as u16 <= w, "outside the bar at w={w}");
+                end = x + t.len() as u16;
+            }
+        }
+        // Wide: every mark is there, 0 dB at the right edge.
+        let wide = vu_scale_labels(60);
+        assert_eq!(wide.len(), VU_SCALE_DB.len());
+        assert_eq!(wide.last().map(|(x, t)| x + t.len() as u16), Some(60));
+    }
+
+    #[test]
+    fn compact_vu_draws_three_rows_centred_in_a_tall_area() {
+        let area = Rect::new(3, 2, 40, 13);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Vu);
+        v.samples = vec![(0.5, 0.25); 4096];
+        v.render(area, &mut buf, &test_theme(), info());
+        let rows = buf_text(&buf, area);
+        let (l, r, sc) = vu_rows(area).unwrap();
+        let idx = |y: u16| (y - area.y) as usize;
+        assert!(rows[idx(l)].contains('L') && rows[idx(l)].contains('█'));
+        assert!(rows[idx(r)].contains('R') && rows[idx(r)].contains('█'));
+        assert!(rows[idx(sc)].contains("-48") && rows[idx(sc)].contains('0'));
+        // Nothing outside those three rows.
+        for (i, line) in rows.iter().enumerate() {
+            let y = area.y + i as u16;
+            if y != l && y != r && y != sc {
+                assert!(line.trim().is_empty(), "row {i}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_vu_fits_the_minimum_strip() {
+        // The inner area under a cover box: VU_HEIGHT minus the borders.
+        let area = Rect::new(0, 0, 30, VU_HEIGHT - 2);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Vu);
+        v.render(area, &mut buf, &test_theme(), info());
+        let rows = buf_text(&buf, area);
+        assert!(rows[0].contains('L'));
+        assert!(rows[1].contains('R'));
+        assert!(rows[2].contains("-48"));
+    }
+
+    #[test]
+    fn spin_stands_while_not_playing() {
+        let mut v = VizState::new(VizKind::Discman);
+        for _ in 0..30 {
+            v.advance_spin(0.033, false);
+        }
+        assert_eq!(v.angle(), 0.0);
+        assert!(!v.is_spinning());
+    }
+
+    #[test]
+    fn spin_eases_in_and_out() {
+        let mut v = VizState::new(VizKind::Discman);
+        // The first step after start turns less than a full-speed step.
+        v.advance_spin(0.05, true);
+        let first = v.angle();
+        let full = 0.05 * std::f64::consts::TAU * SPIN_REVS_PER_SEC;
+        assert!(first > 0.0 && first < full * 0.5, "{first} vs {full}");
+        // After the ease time it runs at full speed.
+        for _ in 0..20 {
+            v.advance_spin(0.05, true);
+        }
+        let before = v.angle();
+        v.advance_spin(0.05, true);
+        let step = (v.angle() - before).rem_euclid(std::f64::consts::TAU);
+        assert!((step - full).abs() < 1e-6, "{step} vs {full}");
+        // Stopping keeps turning a little, then stands within the ease time.
+        v.advance_spin(0.05, false);
+        assert!(v.is_spinning());
+        for _ in 0..10 {
+            v.advance_spin(0.05, false);
+        }
+        assert!(!v.is_spinning());
+        let still = v.angle();
+        v.advance_spin(0.05, false);
+        assert_eq!(v.angle(), still);
+    }
+
+    #[test]
+    fn angle_wraps_into_one_turn() {
+        let mut v = VizState::new(VizKind::Discman);
+        for _ in 0..1000 {
+            v.advance_spin(0.1, true);
+            assert!((0.0..std::f64::consts::TAU).contains(&v.angle()));
         }
     }
 }

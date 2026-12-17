@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,8 @@ pub struct NowPlaying {
     pub track_number: Option<u32>,
     pub shuffle: bool,
     pub loop_status: String,
+    /// `file://` URL of the cover in the cache, sent as `mpris:artUrl`.
+    pub art_url: Option<String>,
 }
 
 fn us_to_frames(us: i64) -> i64 {
@@ -117,6 +119,25 @@ fn playback_status(shared: &Shared) -> &'static str {
     }
 }
 
+/// `file://` URL for a local path: absolute only, percent-encoded per RFC 3986
+/// (unreserved characters and `/` stay literal). `None` for relative paths.
+pub fn file_url(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                url.push(b as char)
+            }
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(url)
+}
+
 fn metadata_map(now: &NowPlaying) -> HashMap<String, OwnedValue> {
     let mut m = HashMap::new();
     let mut put = |k: &str, v: Value<'_>| {
@@ -141,6 +162,9 @@ fn metadata_map(now: &NowPlaying) -> HashMap<String, OwnedValue> {
         put("xesam:artist", Value::from(vec![now.artist.clone()]));
         if let Some(n) = now.track_number {
             put("xesam:trackNumber", Value::from(n as i32));
+        }
+        if let Some(url) = &now.art_url {
+            put("mpris:artUrl", Value::from(url.clone()));
         }
     }
     m
@@ -294,9 +318,28 @@ impl PlayerIface {
     }
 }
 
+/// How often the MPRIS thread re-checks state when nobody pokes it.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Sleep until poked or `timeout` passes. Pokes that piled up while the
+/// thread was busy collapse into one wake-up.
+fn wait_wake(rx: &Receiver<()>, timeout: Duration) {
+    match rx.recv_timeout(timeout) {
+        Ok(()) => while rx.try_recv().is_ok() {},
+        Err(RecvTimeoutError::Timeout) => {}
+        // The app side is gone (shutting down): fall back to plain polling.
+        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(timeout),
+    }
+}
+
 /// Serve MPRIS until the process exits. Also emits PropertiesChanged when the
 /// visible state moves, so `playerctl --follow` and shell widgets update.
-pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisCmd>) {
+///
+/// Returns a wake handle: send `()` after changing `now` and the thread
+/// publishes the change at once instead of at its next 500 ms poll, so the
+/// metadata switches together with the sound at a gapless track change.
+pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisCmd>) -> Sender<()> {
+    let (wake_tx, wake_rx) = channel::<()>();
     std::thread::Builder::new()
         .name("mpris".into())
         .spawn(move || {
@@ -326,7 +369,7 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
             let mut last_now = NowPlaying::default();
             let mut last_vol = u8::MAX;
             loop {
-                std::thread::sleep(Duration::from_millis(500));
+                wait_wake(&wake_rx, POLL);
                 let status = playback_status(&shared);
                 let snap = now.lock().map(|n| n.clone()).unwrap_or_default();
                 let vol = shared.volume.load(Relaxed);
@@ -361,4 +404,107 @@ pub fn spawn(shared: Arc<Shared>, now: Arc<Mutex<NowPlaying>>, tx: Sender<MprisC
             }
         })
         .ok();
+    wake_tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    #[test]
+    fn poke_wakes_the_thread_early() {
+        let (tx, rx) = channel();
+        tx.send(()).unwrap();
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn poke_from_another_thread_interrupts_the_wait() {
+        let (tx, rx) = channel();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            tx.send(()).unwrap();
+            tx
+        });
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let _tx = h.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_poke_the_wait_times_out() {
+        let (tx, rx) = channel::<()>();
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50));
+        drop(tx);
+    }
+
+    #[test]
+    fn many_pokes_collapse_into_one_wake() {
+        let (tx, rx) = channel();
+        for _ in 0..5 {
+            tx.send(()).unwrap();
+        }
+        wait_wake(&rx, Duration::from_secs(5));
+        assert!(rx.try_recv().is_err(), "queued pokes were not drained");
+    }
+
+    #[test]
+    fn dropped_sender_falls_back_to_polling() {
+        let (tx, rx) = channel::<()>();
+        drop(tx);
+        let t = Instant::now();
+        wait_wake(&rx, Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn file_url_encodes_special_characters() {
+        assert_eq!(
+            file_url(Path::new("/home/u/.cache/spndl/covers/a b#c%é.jpg")).as_deref(),
+            Some("file:///home/u/.cache/spndl/covers/a%20b%23c%25%C3%A9.jpg")
+        );
+        assert_eq!(
+            file_url(Path::new("/tmp/plain-1_2.png")).as_deref(),
+            Some("file:///tmp/plain-1_2.png")
+        );
+    }
+
+    #[test]
+    fn file_url_rejects_relative_paths() {
+        assert_eq!(file_url(Path::new("covers/a.jpg")), None);
+    }
+
+    fn playing(art_url: Option<String>, track: Option<u32>) -> NowPlaying {
+        NowPlaying {
+            title: "T".into(),
+            artist: "A".into(),
+            album: "B".into(),
+            length_secs: 10,
+            track_number: track,
+            art_url,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn metadata_contains_art_url_when_set() {
+        let url = "file:///tmp/c.jpg".to_string();
+        let m = metadata_map(&playing(Some(url.clone()), Some(1)));
+        let v = m.get("mpris:artUrl").expect("artUrl present");
+        assert_eq!(<&str>::try_from(v).unwrap(), url);
+    }
+
+    #[test]
+    fn metadata_omits_art_url_when_unset_or_no_track() {
+        assert!(!metadata_map(&playing(None, Some(1))).contains_key("mpris:artUrl"));
+        let m = metadata_map(&playing(Some("file:///tmp/c.jpg".into()), None));
+        assert!(!m.contains_key("mpris:artUrl"));
+    }
 }

@@ -28,15 +28,25 @@ they add per unit of effort; within a tier, items are independent.
 
 ## Next (bigger features)
 
-- **Gapless playback** — prefetch the next track's first sectors into a
-  second ring while the current one drains; crossfade as an option. Matters
-  for live albums and DJ-mix discs.
+- ~~**Gapless playback**~~ — done: in-order audio tracks play as one
+  continuous stream and the track switches exactly when its first sample
+  reaches the device; shuffle/repeat-one drop the buffered next track.
+  Matters for live albums and DJ-mix discs.
+  - **Crossfade** as an option — still open.
 - **Rip-through-listen** — optionally keep what cdparanoia already streamed
   while *playing*: encode to FLAC/Opus on the fly so listening to a disc once
   leaves a tagged rip for free (the `R` panel already covers deliberate rips).
-- **Album art in the terminal** — fetch from the Cover Art Archive by
-  MusicBrainz release, render via kitty/sixel graphics where supported,
-  half-block cells elsewhere; new pane or replaces the visualizer.
+- ~~**Album art in the terminal**~~ — done: cover from the Cover Art Archive
+  (by MusicBrainz release, then release group; a local picture in the cache
+  wins), drawn via kitty Unicode placeholders where supported, braille or
+  ASCII cells elsewhere (`a` toggles, `A` switches renderer); also served as
+  `mpris:artUrl`.
+- ~~**Lyrics**~~ — done: LRCLIB lookup, time-synced lyrics that scroll with
+  the song (`[` / `]` adjust the sync per track) or plain lyrics scrolled by
+  hand; `l` toggles the pane.
+- ~~**Spinning cover disc**~~ — done: the cover cut into a spinning CD as
+  the cover's spin mode (`c`; kitty pre-rotated frames, braille/ASCII cached
+  steps), easing on pause and stop.
 - **Program mode + A-B repeat** — classic CD-player track programming
   (`P` to queue an order) and A-B loop within a track.
 - **Scrobbling** — ListenBrainz first (open API), Last.fm second.

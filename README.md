@@ -1,153 +1,168 @@
 # spndl
 
-A flashy, full-featured audio-CD player — and disc ripper — for the terminal.
-Rust + ratatui.
+spndl is an audio-CD player and ripper for the Linux terminal. Put a CD in
+the drive and it plays it directly, shows the album, artist and track titles,
+draws a visualizer, and can show the album cover and synced lyrics next to
+the track list. One key rips the disc to tagged FLAC files.
 
-![spndl demo: visualizers and themes while playing, then ripping a game disc (with the ASCII platformer) and a DVD movie](assets/demo.gif)
-
-spndl reads audio straight off the disc (the kernel's raw CD-DA reads, the
-way a hardware player or fooyin does) and plays the PCM stream itself through
-PipeWire/ALSA (via cpal) — no external player process.
-Owning the stream is what makes pause, seeking, software volume and the
-sample-fed visualizers possible.
+![spndl demo: the album cover in half-block and quarter-block, the spinning cover, the visualizers, synced lyrics and theme changes](assets/demo.gif)
 
 ## Install & run
 
 ```sh
-git clone https://github.com/ghostfrogcherry/spndl
+git clone https://github.com/dox187/spndl
 cargo install --path spndl        # puts `spndl` in ~/.cargo/bin
 ```
 
 ```
-spndl            # play CDs from /dev/sr0 (or `device` in config)
-spndl --demo     # no drive? full app with a built-in synthesized demo disc
-spndl -d /dev/sr1
+spndl              # play the CD in /dev/sr0 (or the `device` from the config)
+spndl -d /dev/sr1  # use another drive this time
+spndl --demo       # no drive needed: the full app with a built-in demo disc
+spndl --demo --disc-id <MusicBrainz disc ID>
 ```
 
-With no disc loaded it sits on a themed "insert an audio CD" screen and
-auto-detects the disc within a second of the tray closing. For real discs
-you need read access to the drive (usually the
-`optical` group — `sudo usermod -aG optical $USER`, then re-login). Press
-`?` inside the app for all the keys.
+`--demo --disc-id` shapes the demo disc like a real CD: the track lengths,
+album, artist and titles come from MusicBrainz, while the sound is still the
+synthesized demo. Disc IDs are listed on every MusicBrainz release page under
+"Disc IDs".
 
-## Features
+To read real discs you need access to the drive, usually through the
+`optical` group (`sudo usermod -aG optical $USER`, then log in again).
+spndl notices when a disc goes in or comes out, so you can start it first
+and insert the CD later. Press `?` in the app to see all keys.
 
-- **Transport**: play/pause, stop, next/prev, seek ±5 s / ±30 s, direct track
-  jump (type the number, press enter), shuffle, repeat off/track/disc,
-  volume 0–100 %.
-- **Visualizers** (cycle with `v`): spectrum analyzer with peak-hold, stereo
-  VU meters, oscilloscope, and an ASCII Discman with a spinning CD.
-- **Themes** (cycle with `t`): Hi-Fi Phosphor, Amber CRT, Vaporwave, Nord,
-  Dracula — plus your own (see below).
-- **Metadata**: MusicBrainz lookup by disc ID (computed from the TOC per the
-  MusicBrainz spec), gnudb/CDDB fallback, cached as JSON in `~/.cache/spndl/`
-  so each disc is fetched once. Offline or unknown discs show "Audio CD" /
-  "Track N". The UI never blocks on the network.
-- Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
-  ejects / closes the tray.
-- **MPRIS**: media keys, `playerctl`, desktop widgets and anything else on
-  the D-Bus session bus can control spndl (disable with `mpris = false`).
-- **Resume**: position is remembered per disc; re-insert one and press `c`
-  to pick up where you stopped.
-- **Ripping** (`R`): spndl recognizes what's in the drive and offers the
-  right formats, with a live progress panel (speed / ETA / gradient gauge):
-  - *Audio CD* → tagged FLAC tracks (`cdparanoia` → `flac`), named from the
-    metadata lookup.
-  - *Game / software CD*, incl. mixed-mode PS1-era discs → raw **BIN+CUE**
-    via `cdrdao` (the format emulators want), or a plain **ISO**.
-  - *DVD-ROM* (PS2-era games, data DVDs) → **ISO** via `ddrescue` (falls
-    back to `dd`; ddrescue survives scratched discs and leaves a rescue map).
-  - *DVD-Video movies* → decrypted **VIDEO_TS** mirror via `dvdbackup` +
-    libdvdcss (plays anywhere, HandBrake-ready), or a raw ISO (CSS stays,
-    but mpv/VLC play those fine with libdvdcss installed).
+## The screen
 
-  While a game disc rips, a tiny self-playing ASCII platformer runs above
-  the progress bar — procedurally generated terrain, coins, crates, water
-  gaps, all in the theme's gradient.
+- **Now playing** (top left): album, artist, the track title, a progress bar
+  with the time, and the volume, shuffle and repeat state.
+- **Tracks and lyrics** (right): the track list with lengths. When lyrics are
+  on they appear under the list or take over the whole column.
+- **Cover and visualizer** (bottom left): the album cover and the visualizer
+  share this pane. Turn either one off and the other gets the whole pane.
+  With both off, the lyrics move here.
 
-  Only `dd` is assumed; anything missing is shown greyed-out with the exact
-  package to install. Rips land in `~/Discs` (`rip_dir` in config). Insert a
-  data disc and spndl shows its label/size straight off the ISO 9660 header
-  with a "press R to rip" screen. Blu-ray (AACS) and heavily
-  copy-protected PC CDs are out of scope.
+The visualizers are a spectrum analyzer, stereo VU meters, an oscilloscope
+and a Discman with a spinning CD (skipped while the cover spins).
 
 ## Keys
 
 | Key | Action | Key | Action |
 |-----|--------|-----|--------|
-| `space` | play / pause | `s` | shuffle on/off |
-| `enter` | play selected track | `r` | repeat off/track/disc |
-| `x` | stop | `t` | next theme |
-| `n` / `p` | next / previous track | `v` | next visualizer |
-| `↑` / `↓` | select track | `e` | eject / close tray |
-| `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
-| `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
-| `+` / `-` | volume | `q` | quit |
-| `c` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `D` | demo: cycle disc type | | |
+| `space` | play / pause | `x` | stop |
+| `enter` | play the selected track | `n` / `p` | next / previous track |
+| `↑` `↓` (`k` `j`) | move in the track list or scroll lyrics | `1`–`99` `enter` | jump to a track number |
+| `PgUp` `PgDn` `Home` `End` | page / jump in the focused pane | `Tab` | switch focus between tracks and lyrics |
+| `←` / `→` | seek 5 s | `<` / `>` (or shift + `←` `→`) | seek 30 s |
+| `+` / `-` | volume | `s` | shuffle on / off |
+| `r` | repeat: off / track / disc | `u` | resume where you stopped last time |
+| `v` | visualizer: spectrum / VU / scope / Discman / off | `t` | next theme |
+| `c` | cover: static / spinning CD / off | `C` | next cover renderer |
+| `l` | lyrics: off / under the tracks / full column | `[` / `]` | lyrics 0.25 s earlier / later |
+| `m` | look the disc up online again | `R` | rip the disc |
+| `e` | eject / close the tray | `?` | help |
+| `esc` | clear a half-typed track number | `q` | quit |
 
-## Requirements
+In `--demo`, `D` switches the demo disc between an audio CD and the data disc
+types, so you can try the rip panel.
 
-- Linux, PipeWire (or plain ALSA) for output.
-- `cdparanoia` on `$PATH` for FLAC rips and for verified playback
-  (`paranoia = "overlap"`/`"full"`); plain playback needs nothing extra.
-- Read access to the drive (`/dev/sr0`), usually the `optical` group.
-- For ripping, whichever tools you want: `flac` (audio), `ddrescue` (better
-  ISOs), `cdrdao` (BIN/CUE), `dvdbackup` + `libdvdcss` (movies). On Arch:
-  `sudo pacman -S flac ddrescue cdrdao dvdbackup libdvdcss`.
+spndl remembers the playback position for each disc. When you insert a disc
+you listened to before, `u` continues from there.
 
-## Build
+## Lyrics and cover art
 
-```
-cargo build --release     # binary at target/release/spndl
-cargo test                # TOC math, MusicBrainz disc-ID spec vector, etc.
-```
+Lyrics come from [LRCLIB](https://lrclib.net), a free community database.
+spndl looks them up once it knows the artist and titles, and only while the
+lyrics are shown. Synced lyrics follow the song and keep the current line in
+the middle; if they run early or late, `[` and `]` move them by 0.25 s, and
+spndl remembers that offset for the track. Lyrics without timing stay still
+and you scroll them yourself. Lyrics are off until you press `l`.
+
+The cover comes from the Cover Art Archive. To use your own picture, save it
+as `~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file always
+wins. `c` shows it still, cut into a CD that spins while the music plays,
+or not at all; with the cover off nothing is downloaded. `C` switches how
+the picture is drawn: kitty graphics, quarter blocks, half blocks, braille
+or ASCII. The default, `auto`, uses kitty graphics where the terminal
+supports them and half blocks elsewhere.
+
+## Ripping audio CDs
+
+Press `R` with an audio CD in the drive, choose **FLAC tracks** and press
+`enter`.
+
+- **Format:** one lossless FLAC file per track (needs `cdparanoia` and
+  `flac`), tagged with title, artist, album, album artist, track number and
+  year from the disc's metadata.
+- **Where:** `rip_dir` in the config (default `~/Discs`), one folder per album:
+  `Artist - Album/01 - Title.flac`. A disc without metadata goes to
+  `Unknown Artist - Audio CD <id>/01 - Track 01.flac`.
+- **Cancel:** press `esc` twice while it runs.
+
+It can also copy game and video discs, but that is not its main purpose.
 
 ## Config
 
-`~/.config/spndl/config.toml` — every field optional:
+The config file is `~/.config/spndl/config.toml` (or
+`$XDG_CONFIG_HOME/spndl/config.toml`). spndl creates it at first start with
+every key at its default and a comment on each line. When you change a
+setting in the app (theme, volume, visualizer, shuffle, repeat, lyrics,
+cover, cover renderer), spndl saves it to the file. Your own comments and
+edits are kept. `-d` on the command line is not saved.
 
-```toml
-device = "/dev/sr0"
-theme = "hifi"          # loose match: "amber", "vaporwave", "nord", ...
-volume = 80             # 0-100
-visualizer = "spectrum" # spectrum | vu | scope | discman
-mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
-rip_dir = "~/Discs"     # where rips land
-paranoia = "off"        # playback read checking: off | overlap | full
-```
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `device` | `"/dev/sr0"` | the CD drive |
+| `theme` | `"hifi"` | theme name; a partial name such as `"amber"` or `"nord"` works |
+| `volume` | `80` | 0–100 |
+| `visualizer` | `"spectrum"` | `spectrum`, `vu`, `scope`, `discman` or `off` |
+| `mpris` | `true` | let media keys, `playerctl` and desktop widgets control spndl |
+| `rip_dir` | `"~/Discs"` | where rips are saved |
+| `paranoia` | `"off"` | error checking while playing: `off`, `overlap` or `full`; the checked modes need `cdparanoia` and make track starts and seeks slower. Rips always use full checking. |
+| `shuffle` | `false` | `true` or `false` |
+| `repeat` | `"off"` | `off`, `track` or `disc` |
+| `lyrics` | `"off"` | `off`, `split` (under the tracks) or `full` |
+| `cover` | `"static"` | `static`, `spin` or `off` |
+| `cover_renderer` | `"auto"` | `auto`, `kitty`, `quarterblock`, `halfblock`, `braille` or `ascii` |
+| `lyrics_offset_ms` | `0` | shift all lyrics; positive shows them earlier. Set by hand only. |
 
-`paranoia` only affects playback; rips always use full paranoia. With
-`"off"` spndl reads the drive itself, a third of a second at a time, like a
-hardware player, fooyin, mpv or VLC. The other modes go through cdparanoia,
-which verifies what it reads but only writes in ~16 s bursts (it buffers
-~2.7 MB internally), so the drive goes quiet for seconds at a time and
-track starts and seeks take several seconds.
+## Themes
 
-## User themes
-
-Drop TOML files in `~/.config/spndl/themes/` (see `examples/solar.toml`):
+`t` cycles the built-in themes: Hi-Fi Phosphor, Amber CRT, Vaporwave, Nord
+and Dracula. To add your own, put a TOML file in `~/.config/spndl/themes/`
+(see `examples/solar.toml`):
 
 ```toml
 name = "Solar"
 bg = "#001b26"          # required
 fg = "#93a1a1"          # required
 accent = "#b58900"      # required
-dim = "#586e75"         # optional (derived from bg/fg if omitted)
-border = "#268bd2"      # optional (defaults to accent)
-gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900"]  # optional
+dim = "#586e75"         # optional
+border = "#268bd2"      # optional
+gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900"]  # optional, low to high
 ```
 
-`bg`/`fg`/`accent` are required; the rest are derived if omitted. The gradient
-colors the visualizers low→high. Invalid files are skipped silently.
+## Online services
 
-## Status / testing notes
+spndl needs no account and sends nothing personal. It uses:
 
-Developed and verified end-to-end in `--demo` mode (playback through
-PipeWire, all keys, visualizers, themes, empty states; audio rips produce
-real tagged FLACs through the actual encoder pipeline, data-disc rips are
-simulated). The hardware paths — real TOC reads and disc-type detection via
-the CDROM ioctls, raw audio reads, the external ripper tools,
-eject/close — follow the documented kernel/tool interfaces but have **not
-yet been smoke-tested against a physical drive**; if anything misbehaves
-when a drive is attached, that's the first place to look.
+- **MusicBrainz** to identify the disc and get the album, artist and track
+  titles, with **gnudb** as a fallback. This happens whenever a disc is read.
+- **LRCLIB** for lyrics, only while lyrics are shown. `lyrics = "off"` stops it.
+- **Cover Art Archive** for the cover. `cover = "off"` stops it.
+
+Everything is cached in `~/.cache/spndl/`, so each disc is looked up once.
+If a lookup fails, spndl retries in the background; `m` retries at once.
+Plain `--demo` makes no network requests.
+
+## Requirements & build
+
+- Linux with PipeWire or ALSA.
+- Read access to the CD drive.
+- For ripping audio CDs: `cdparanoia` and `flac` (on Arch:
+  `sudo pacman -S cdparanoia flac`). Game and video discs use `ddrescue`,
+  `cdrdao`, `dvdbackup` and `libdvdcss` when installed.
+
+```
+cargo build --release     # binary at target/release/spndl
+cargo test
+```

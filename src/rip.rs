@@ -28,6 +28,7 @@ const DATA_SECTOR: u64 = 2048;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RipTarget {
     /// An audio or mixed-mode CD (the disc spndl can also play).
     AudioCd {
@@ -236,6 +237,25 @@ impl RipJob {
             .lock()
             .map(|p| p.outcome.is_some())
             .unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+impl RipJob {
+    /// A job that never ran anything, for tests that only need `job.is_some()`.
+    pub fn idle_for_test() -> Self {
+        RipJob {
+            progress: Arc::new(Mutex::new(Progress {
+                phase: "test".into(),
+                done: 0,
+                total: 0,
+                speed: 0.0,
+                dest: String::new(),
+                started: Instant::now(),
+                outcome: None,
+            })),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
