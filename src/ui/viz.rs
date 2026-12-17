@@ -66,11 +66,16 @@ impl VizKind {
         k
     }
 
-    /// `self` if allowed, otherwise the next allowed kind in the cycle
+    /// `self` if allowed, otherwise the next allowed visualizer in the cycle
     /// (used when the cover switches to spin while a disc kind is active).
+    /// `Off` is skipped too, so a visualizer stays on screen.
     pub fn allowed(self, skip_discs: bool) -> Self {
         if skip_discs && self.is_disc() {
-            self.next_allowed(true)
+            let mut k = self.next_allowed(true);
+            if k == VizKind::Off {
+                k = k.next_allowed(true);
+            }
+            k
         } else {
             self
         }
@@ -728,7 +733,7 @@ mod tests {
         assert_eq!(VizKind::from_name("off"), Some(VizKind::Off));
         assert_eq!(VizKind::Scope.next_allowed(true), VizKind::Off);
         assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
-        assert_eq!(VizKind::Discman.allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Spectrum);
         assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
         assert_eq!(VizKind::CoverDisc.name(), "coverdisc");
         assert_eq!(VizKind::from_name("coverdisc"), Some(VizKind::CoverDisc));
@@ -778,8 +783,9 @@ mod tests {
                 assert_eq!(k.allowed(true), k);
             }
         }
-        assert_eq!(Discman.allowed(true), Off);
-        assert_eq!(CoverDisc.allowed(true), Off);
+        assert_eq!(Discman.allowed(true), Spectrum);
+        assert_eq!(CoverDisc.allowed(true), Spectrum);
+        assert_eq!(Off.allowed(true), Off);
         assert_eq!(Discman.allowed(false), Discman);
         assert_eq!(VizKind::from_name("none"), Some(Off));
         assert_eq!(VizKind::from_name("OFF"), Some(Off));

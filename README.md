@@ -198,7 +198,8 @@ the right column holds the track list and the lyrics.
 - **Neither:** the lyrics move to the lower-left pane if they are on (the
   right column then shows the full track list), otherwise the pane is empty.
 - In spin mode (`c` → spin) the cover box shows the album cover spinning as a
-  CD; the Discman and cover disc visualizers are skipped by `v` then.
+  CD; the Discman and cover disc visualizers are skipped by `v` then. If one
+  of them was showing, the visualizer moves on to spectrum.
 
 ## Lyrics
 
@@ -252,13 +253,14 @@ disc, subject to `lyrics` / `cover`.
 
 ## Cover disc visualizer
 
-The last entry of the `v` cycle (`visualizer = "coverdisc"`) shows the album
-cover as a spinning CD: the cover's centre square, cut to a circle with a
-centre hole in a real CD's proportion and a plain hub ring around it. While it
-is active the separate cover box is hidden and the disc takes the whole
-lower-left pane. With the cover in spin mode (`c`) the cover box itself spins
-and this visualizer is skipped. It turns half a revolution per second while the track plays,
-eases to a stop on pause or stop, and eases back up when playback resumes.
+The coverdisc entry of the `v` cycle (`visualizer = "coverdisc"`, just before
+`off`) shows the album cover as a spinning CD: the cover's centre square, cut
+to a circle with a centre hole in a real CD's proportion and a plain hub ring
+around it. While it is active the separate cover box is hidden and the disc
+takes the whole lower-left pane. With the cover in spin mode (`c`) the cover
+box itself spins and this visualizer is skipped. It turns half a revolution
+per second while the track plays, eases to a stop on pause or stop, and eases
+back up when playback resumes.
 Without a cover (none found, still loading, or `c` turned the cover off) the
 drawn Discman-style disc spins in its place.
 

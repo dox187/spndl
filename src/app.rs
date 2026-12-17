@@ -653,7 +653,13 @@ impl App {
             self.sync_lyrics();
         }
         self.sync_focus();
-        self.set_status(format!("lyrics: {}", next.label()));
+        // In the lower-left pane split and full look the same: just "on".
+        let label = if next.is_on() && layout::lyrics_in_lower(self.cover_view, self.viz.kind) {
+            "on"
+        } else {
+            next.label()
+        };
+        self.set_status(format!("lyrics: {label}"));
     }
 
     /// The layout plan for the current state and the last drawn main area.
@@ -3005,9 +3011,11 @@ mod tests {
         assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
         assert_eq!(VizKind::Discman.next_allowed(false), VizKind::CoverDisc);
         assert_eq!(VizKind::CoverDisc.next_allowed(false), VizKind::Off);
-        // Switching the cover to spin moves a disc kind on, others stay.
-        assert_eq!(VizKind::Discman.allowed(true), VizKind::Off);
-        assert_eq!(VizKind::CoverDisc.allowed(true), VizKind::Off);
+        // Switching the cover to spin moves a disc kind on to the next
+        // visualizer (not off), others stay.
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Spectrum);
+        assert_eq!(VizKind::CoverDisc.allowed(true), VizKind::Spectrum);
+        assert_eq!(VizKind::Off.allowed(true), VizKind::Off);
         assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
     }
 

@@ -207,6 +207,25 @@ fn draw_cover_disc(
     }
 }
 
+/// The cover box title: ` ◫ COVER · a · b `, dropping the trailing parts
+/// (and finally the whole title) when the box is too narrow for them.
+fn cover_title(parts: &[&str], box_width: u16) -> String {
+    // The rounded corners take one column on each side.
+    let room = usize::from(box_width.saturating_sub(2));
+    for n in (0..=parts.len()).rev() {
+        let mut t = String::from(" ◫ COVER");
+        for p in &parts[..n] {
+            t.push_str(" · ");
+            t.push_str(p);
+        }
+        t.push(' ');
+        if t.chars().count() <= room {
+            return t;
+        }
+    }
+    String::new()
+}
+
 /// The cover box: the static picture, or the spinning cover disc in
 /// [`CoverView::Spin`]. `prev_square` / `prev_disc_square` are where the kitty
 /// cover / cover disc went last frame: the uploads are made for that size, so
@@ -221,7 +240,7 @@ fn draw_cover(
 ) {
     let mode = app.cover_mode();
     if app.cover_view == CoverView::Spin {
-        let b = block(theme, format!(" ◫ COVER · spin · {} ", mode.label()));
+        let b = block(theme, cover_title(&["spin", mode.label()], area.width));
         let inner = b.inner(area);
         f.render_widget(b, area);
         if app.cover.picture().is_some() {
@@ -241,7 +260,7 @@ fn draw_cover(
         }
         return;
     }
-    let b = block(theme, format!(" ◫ COVER · {} ", mode.label()));
+    let b = block(theme, cover_title(&[mode.label()], area.width));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let picture_id = app.cover.picture().map(|p| p.id);
@@ -854,6 +873,19 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
 mod tests {
     use super::*;
     use ratatui::widgets::Widget;
+
+    #[test]
+    fn the_cover_title_drops_parts_that_do_not_fit() {
+        assert_eq!(cover_title(&["braille"], 40), " ◫ COVER · braille ");
+        assert_eq!(
+            cover_title(&["spin", "kitty"], 40),
+            " ◫ COVER · spin · kitty "
+        );
+        // A 12-column stacked cover box: 10 columns for the title.
+        assert_eq!(cover_title(&["braille"], 12), " ◫ COVER ");
+        assert_eq!(cover_title(&["spin", "ascii"], 18), " ◫ COVER · spin ");
+        assert_eq!(cover_title(&["ascii"], 6), "");
+    }
 
     #[test]
     fn the_disc_square_is_round_inside_the_whole_pane() {
