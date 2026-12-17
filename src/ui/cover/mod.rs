@@ -1,7 +1,7 @@
 //! Shared cover module (plan step C3): renderer choice, the square cover box,
 //! the sampler abstraction the text renderers read from, and their cache.
 //!
-//! The text renderers ([`ascii`], [`braille`]) take a [`Sampler`], not a
+//! The text renderers ([`ascii`], [`braille`], [`halfblock`]) take a [`Sampler`], not a
 //! picture: the still cover passes [`ImageSampler`], the spinning cover disc
 //! of phase 4 passes a rotated, masked sampler. Both then share the same
 //! converters.
@@ -9,6 +9,7 @@
 pub mod ascii;
 pub mod braille;
 pub mod disc;
+pub mod halfblock;
 pub mod spin;
 
 use image::RgbImage;
@@ -27,15 +28,17 @@ pub type Rgb = [u8; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CoverMode {
     Kitty,
+    Halfblock,
     Braille,
     Ascii,
 }
 
 impl CoverMode {
-    /// The `A` cycle: kitty → braille → ascii → kitty.
+    /// The `A` cycle: kitty → halfblock → braille → ascii → kitty.
     pub fn next(self) -> Self {
         match self {
-            CoverMode::Kitty => CoverMode::Braille,
+            CoverMode::Kitty => CoverMode::Halfblock,
+            CoverMode::Halfblock => CoverMode::Braille,
             CoverMode::Braille => CoverMode::Ascii,
             CoverMode::Ascii => CoverMode::Kitty,
         }
@@ -44,6 +47,7 @@ impl CoverMode {
     pub fn label(self) -> &'static str {
         match self {
             CoverMode::Kitty => "kitty",
+            CoverMode::Halfblock => "halfblock",
             CoverMode::Braille => "braille",
             CoverMode::Ascii => "ascii",
         }
@@ -53,18 +57,21 @@ impl CoverMode {
     pub fn renderer(self) -> CoverRenderer {
         match self {
             CoverMode::Kitty => CoverRenderer::Kitty,
+            CoverMode::Halfblock => CoverRenderer::Halfblock,
             CoverMode::Braille => CoverRenderer::Braille,
             CoverMode::Ascii => CoverRenderer::Ascii,
         }
     }
 
     /// `auto` → kitty when `kitty_auto` (detected, allow-listed, not under
-    /// tmux), else braille. An explicit choice is taken as is.
+    /// tmux), else half blocks (truecolour only, no graphics protocol
+    /// needed). An explicit choice is taken as is.
     pub fn resolve(renderer: CoverRenderer, kitty_auto: bool) -> Self {
         match renderer {
             CoverRenderer::Auto if kitty_auto => CoverMode::Kitty,
-            CoverRenderer::Auto => CoverMode::Braille,
+            CoverRenderer::Auto => CoverMode::Halfblock,
             CoverRenderer::Kitty => CoverMode::Kitty,
+            CoverRenderer::Halfblock => CoverMode::Halfblock,
             CoverRenderer::Braille => CoverMode::Braille,
             CoverRenderer::Ascii => CoverMode::Ascii,
         }
@@ -181,6 +188,8 @@ impl Sampler for ImageSampler<'_> {
 pub struct Glyph {
     pub ch: char,
     pub fg: Rgb,
+    /// Background colour; `None` = the theme background.
+    pub bg: Option<Rgb>,
 }
 
 /// Output of a text renderer: `width × height` cells, row-major, `None` =
@@ -210,7 +219,8 @@ impl Rendered {
 }
 
 /// Copy `r` into `buf` at `area`'s top-left; glyphs get their colour as
-/// foreground and `bg` as background, empty cells are left untouched.
+/// foreground and their own background (else `bg`), empty cells are left
+/// untouched.
 pub fn blit(buf: &mut Buffer, area: Rect, r: &Rendered, bg: Color) {
     let area = area.intersection(buf.area);
     let mut utf8 = [0u8; 4];
@@ -220,7 +230,7 @@ pub fn blit(buf: &mut Buffer, area: Rect, r: &Rendered, bg: Color) {
             let cell = &mut buf[(area.x + col, area.y + row)];
             cell.set_symbol(g.ch.encode_utf8(&mut utf8))
                 .set_fg(Color::Rgb(g.fg[0], g.fg[1], g.fg[2]))
-                .set_bg(bg);
+                .set_bg(g.bg.map_or(bg, |c| Color::Rgb(c[0], c[1], c[2])));
         }
     }
 }
@@ -339,6 +349,7 @@ fn draw_ready(
         };
         match mode {
             CoverMode::Ascii => ascii::render(&sampler, square.width, square.height),
+            CoverMode::Halfblock => halfblock::render(&sampler, square.width, square.height),
             _ => braille::render(
                 &sampler,
                 square.width,
@@ -527,16 +538,19 @@ mod tests {
         r.cells[0] = Some(Glyph {
             ch: '@',
             fg: [1, 2, 3],
+            bg: None,
         });
         r.cells[3] = Some(Glyph {
             ch: '\u{28FF}',
             fg: [9, 8, 7],
+            bg: Some([4, 4, 4]),
         });
         blit(&mut buf, Rect::new(2, 1, 2, 2), &r, Color::Rgb(5, 5, 5));
         assert_eq!(buf[(2, 1)].symbol(), "@");
         assert_eq!(buf[(2, 1)].fg, Color::Rgb(1, 2, 3));
         assert_eq!(buf[(2, 1)].bg, Color::Rgb(5, 5, 5));
         assert_eq!(buf[(3, 2)].symbol(), "\u{28FF}");
+        assert_eq!(buf[(3, 2)].bg, Color::Rgb(4, 4, 4), "own background wins");
         // Empty cells untouched.
         assert_eq!(buf[(3, 1)].symbol(), " ");
         assert_eq!(buf[(3, 1)].bg, Color::Reset);
@@ -550,6 +564,7 @@ mod tests {
             *c = Some(Glyph {
                 ch: '#',
                 fg: [0, 0, 0],
+                bg: None,
             });
         }
         blit(&mut buf, Rect::new(1, 1, 5, 5), &r, Color::Black);
@@ -661,7 +676,12 @@ mod tests {
         let th = theme(Color::Rgb(10, 10, 20));
         let state = CoverState::Ready(picture(64, 48));
         let area = Rect::new(1, 1, 50, 14);
-        for mode in [CoverMode::Braille, CoverMode::Ascii, CoverMode::Kitty] {
+        for mode in [
+            CoverMode::Halfblock,
+            CoverMode::Braille,
+            CoverMode::Ascii,
+            CoverMode::Kitty,
+        ] {
             let mut buf = Buffer::empty(Rect::new(0, 0, 52, 16));
             let mut cache = RenderCache::default();
             let sq = draw(&mut buf, area, &th, &state, mode, &mut cache, None);

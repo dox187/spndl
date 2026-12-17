@@ -117,6 +117,7 @@ pub fn render(sampler: &dyn Sampler, width: u16, height: u16, opts: Options) -> 
             out.cells[r * w + c] = Some(Glyph {
                 ch: cell_char(bits_of(&on)),
                 fg,
+                bg: None,
             });
         }
     }

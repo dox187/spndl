@@ -141,13 +141,13 @@ pub struct App {
     cover_rx: Receiver<CoverEvent>,
     /// Cover requests of the current disc still running.
     cover_pending: usize,
-    /// Cached braille/ASCII rendering of the cover box.
+    /// Cached text rendering (half block/braille/ASCII) of the cover box.
     pub cover_cache: RenderCache,
     kitty: Kitty,
     /// The square the kitty cover was drawn into last frame (kitty mode with
     /// a picture only); the upload is made for exactly this size.
     pub cover_square: Option<ratatui::layout::Rect>,
-    /// Cached braille/ASCII angle steps of the cover disc visualizer (V3).
+    /// Cached text angle steps of the cover disc visualizer (V3).
     pub spin_cache: SpinCache,
     /// Kitty frames of the cover disc visualizer (V4).
     kitty_disc: KittyDisc,
@@ -1504,7 +1504,7 @@ impl App {
         self.set_status(format!("cover: {}", next.label()));
     }
 
-    /// The `A` key: kitty → braille → ascii, saved as an explicit choice.
+    /// The `A` key: kitty → halfblock → braille → ascii, saved as an explicit choice.
     fn next_cover_renderer(&mut self) {
         let mode = self.cover_mode().next();
         self.cover_renderer = mode.renderer();
@@ -2456,7 +2456,12 @@ mod tests {
 
     #[test]
     fn saved_cover_renderer_round_trips() {
-        for mode in [CoverMode::Kitty, CoverMode::Braille, CoverMode::Ascii] {
+        for mode in [
+            CoverMode::Kitty,
+            CoverMode::Halfblock,
+            CoverMode::Braille,
+            CoverMode::Ascii,
+        ] {
             assert_eq!(CoverMode::resolve(mode.renderer(), false), mode);
             assert_eq!(CoverMode::resolve(mode.renderer(), true), mode);
         }
@@ -2466,7 +2471,26 @@ mod tests {
         );
         assert_eq!(
             CoverMode::resolve(CoverRenderer::Auto, false),
-            CoverMode::Braille
+            CoverMode::Halfblock
+        );
+    }
+
+    #[test]
+    fn the_cover_renderer_cycle_order() {
+        let mut m = CoverMode::Kitty;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            m = m.next();
+            seen.push(m);
+        }
+        assert_eq!(
+            seen,
+            [
+                CoverMode::Halfblock,
+                CoverMode::Braille,
+                CoverMode::Ascii,
+                CoverMode::Kitty
+            ]
         );
     }
 

@@ -45,6 +45,7 @@ pub fn render(sampler: &dyn Sampler, width: u16, height: u16) -> Rendered {
                 out.cells[row as usize * width as usize + col as usize] = Some(Glyph {
                     ch: ramp_char(luminance(rgb)),
                     fg: normalize(rgb),
+                    bg: None,
                 });
             }
         }
