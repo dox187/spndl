@@ -63,7 +63,9 @@ you need read access to the drive (usually the
   hand. Off by default. See "Lyrics" below.
 - **Cover**: the album cover in the lower-left pane, from the Cover Art
   Archive (or your own picture), drawn with kitty graphics where the terminal
-  supports them and with braille or ASCII cells elsewhere; also the
+  supports them and with half-block (`▀`, two true-colour pixels per cell),
+  braille or ASCII cells elsewhere (`auto` picks half blocks there, also
+  under tmux); also the
   `mpris:artUrl` for desktop widgets. `a` toggles it, `A` switches renderer.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
@@ -106,7 +108,7 @@ you need read access to the drive (usually the
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` (or `=` / `_`) | volume | `q` | quit |
 | `c` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `a` | cover on / off | `A` | next cover / cover disc renderer (kitty / braille / ascii) |
+| `a` | cover on / off | `A` | next cover / cover disc renderer (kitty / halfblock / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
 | `l` | track list ⇄ lyrics | `[` / `]` | lyrics earlier / later by 0.25 s |
 | `PgUp` / `PgDn` | scroll lyrics | `Home` / `End` | lyrics to top / bottom |
@@ -154,7 +156,7 @@ shuffle = false         # s
 repeat = "off"          # r: off | track | disc
 lyrics = false          # l: lyrics pane shown; lookups only while it is shown
 cover = true            # a: cover shown; false also means nothing is downloaded
-cover_renderer = "auto" # A: auto | kitty | braille | ascii
+cover_renderer = "auto" # A: auto | kitty | halfblock | braille | ascii
 lyrics_offset_ms = 0    # global lyrics sync offset; positive = lyrics earlier
 ```
 
@@ -223,14 +225,14 @@ eases to a stop on pause or stop, and eases back up when playback resumes.
 Without a cover (none found, still loading, or `a` turned the cover off) the
 drawn Discman-style disc spins in its place.
 
-`A` switches the renderer for the cover and the cover disc alike. Braille and
-ASCII render each 3° step once and reuse it. In kitty mode up to 60
+`A` switches the renderer for the cover and the cover disc alike. Half block,
+braille and ASCII render each 3° step once and reuse it. In kitty mode up to 60
 pre-rotated frames are uploaded lazily, the first time each angle is needed,
 and switching frames sends no picture data; until a frame is ready the braille
 disc stands in. Over SSH (`SSH_CONNECTION` set) only 30 frames are used. If
 frame switching flickers in your terminal, `SPNDL_KITTY_SPIN=0` (or `off`,
-`false`, `no`) makes the kitty disc stand still on one frame; braille and
-ASCII keep spinning.
+`false`, `no`) makes the kitty disc stand still on one frame; half block, braille
+and ASCII keep spinning.
 
 ## User themes
 

@@ -10,11 +10,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::disc::{frame_angle, frame_index, DiscSampler};
-use super::{ascii, blit, braille, is_light, CoverMode, Rendered};
+use super::{ascii, blit, braille, halfblock, is_light, CoverMode, Rendered};
 use crate::cover::Picture;
 use crate::theme::Theme;
 
-/// Angle steps per turn for braille and ASCII (3° apart).
+/// Angle steps per turn for the text renderers (3° apart).
 pub const SPIN_STEPS: usize = 120;
 
 /// What a cached set of spin frames depends on. `mode` is never `Kitty`
@@ -86,6 +86,8 @@ pub fn render_step(
     };
     match mode {
         CoverMode::Ascii => ascii::render(&sampler, width, height),
+        // Plain colours, nothing to dither.
+        CoverMode::Halfblock => halfblock::render(&sampler, width, height),
         // Ordered dithering: a position-only threshold, so the dots do not
         // crawl from frame to frame the way error diffusion noise would.
         _ => braille::render(
@@ -236,7 +238,12 @@ mod tests {
     #[test]
     fn render_step_has_the_requested_size_in_every_mode() {
         let pic = picture(1);
-        for mode in [CoverMode::Braille, CoverMode::Ascii, CoverMode::Kitty] {
+        for mode in [
+            CoverMode::Halfblock,
+            CoverMode::Braille,
+            CoverMode::Ascii,
+            CoverMode::Kitty,
+        ] {
             let r = render_step(&pic, 12, 6, mode, false, 5);
             assert_eq!((r.width, r.height), (12, 6), "{mode:?}");
             assert_eq!(r.cells.len(), 72);
@@ -248,7 +255,7 @@ mod tests {
     #[test]
     fn render_step_shows_a_disc_with_a_hole() {
         let pic = picture(1);
-        for mode in [CoverMode::Braille, CoverMode::Ascii] {
+        for mode in [CoverMode::Halfblock, CoverMode::Braille, CoverMode::Ascii] {
             let r = render_step(&pic, 21, 11, mode, false, 0);
             // corners are outside the disc, the middle of a side is on it
             assert!(r.get(0, 0).is_none(), "{mode:?} corner");
@@ -256,6 +263,20 @@ mod tests {
             assert!(r.get(15, 5).is_some(), "{mode:?} body");
             assert!(r.get(5, 5).is_some(), "{mode:?} body");
         }
+    }
+
+    #[test]
+    fn halfblock_frames_differ_between_steps_and_use_both_colours() {
+        let pic = picture(1);
+        let a = render_step(&pic, 21, 11, CoverMode::Halfblock, false, 0);
+        let b = render_step(&pic, 21, 11, CoverMode::Halfblock, false, SPIN_STEPS / 4);
+        assert_ne!(a, b);
+        assert!(a
+            .cells
+            .iter()
+            .flatten()
+            .all(|g| g.ch == '\u{2580}' || g.ch == '\u{2584}'));
+        assert!(a.cells.iter().flatten().any(|g| g.bg.is_some()));
     }
 
     #[test]
