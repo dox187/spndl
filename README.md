@@ -96,7 +96,7 @@ Press `R` with an audio CD in the drive, choose **FLAC tracks** and press
 - **Where:** `rip_dir` in the config (default `~/Discs`), one folder per album:
   `Artist - Album/01 - Title.flac`.
 
-Game and video discs can be ripped too (ISO, BIN/CUE, VIDEO_TS).
+It can also copy game and video discs, but that is not its main purpose.
 
 ## Config
 
