@@ -44,7 +44,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     );
     let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-    // Set again below only if the kitty cover (or cover disc) is drawn
+    // Set again below only if the kitty cover (static or spinning) is drawn
     // this frame.
     let prev_square = app.cover_square.take();
     let prev_disc_square = app.disc_square.take();
@@ -119,12 +119,8 @@ fn draw_main(
         let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
         let inner = vb.inner(va);
         f.render_widget(vb, va);
-        if app.viz.kind == viz::VizKind::CoverDisc && app.cover.picture().is_some() {
-            draw_cover_disc(f, app, theme, inner, prev_disc_square);
-        } else {
-            let info = app.now_info();
-            app.viz.render(inner, f.buffer_mut(), theme, info);
-        }
+        let info = app.now_info();
+        app.viz.render(inner, f.buffer_mut(), theme, info);
     }
     if let Some(ea) = plan.empty {
         f.render_widget(block(theme, String::new()), ea);
@@ -164,8 +160,8 @@ fn recolor_border(buf: &mut Buffer, area: Rect, color: Color) {
     }
 }
 
-/// The spinning cover disc with a picture (V1–V4), for the cover disc
-/// visualizer and for the cover box in [`CoverView::Spin`]. `inner` is the
+/// The spinning cover disc with a picture (V1–V4), for the cover box in
+/// [`CoverView::Spin`] only (no visualizer shows the cover). `inner` is the
 /// pane's inner area; `prev_disc_square` is where the kitty disc went
 /// last frame (its frames are made for that size). Kitty draws the frame for
 /// the current angle once one is uploaded; until then, and in the other

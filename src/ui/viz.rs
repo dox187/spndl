@@ -1,8 +1,8 @@
-//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope, an
-//! ASCII Discman-style portable player with a spinning CD in its window, and
-//! the spinning cover disc (plan phase 4). All of them tap the same
-//! recent-sample buffer published by the player; every disc drawing shares
-//! the spin angle kept in [`VizState`].
+//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope and an
+//! ASCII Discman-style portable player with a spinning CD in its window. All
+//! of them tap the same recent-sample buffer published by the player. No
+//! visualizer shows the cover; the spin angle kept in [`VizState`] is shared
+//! by the discman and the spinning cover (`c` spin mode, `ui::draw_cover`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,37 +28,30 @@ pub enum VizKind {
     Vu,
     Scope,
     Discman,
-    /// The cover picture on a spinning disc (plan step V1). The picture
-    /// case is drawn by `ui::draw_cover_disc`; [`VizState::render`] only
-    /// draws the fallback disc (no cover, still loading, `cover = false`).
-    CoverDisc,
     /// No visualizer: the lower-left pane goes to the cover box, the lyrics
     /// or an empty pane (see `ui::layout`). Draws nothing.
     Off,
 }
 
 impl VizKind {
-    /// The plain `v` cycle: spectrum → vu → scope → discman → coverdisc →
-    /// off → spectrum.
+    /// The plain `v` cycle: spectrum → vu → scope → discman → off →
+    /// spectrum.
     pub fn next(self) -> Self {
         match self {
             VizKind::Spectrum => VizKind::Vu,
             VizKind::Vu => VizKind::Scope,
             VizKind::Scope => VizKind::Discman,
-            VizKind::Discman => VizKind::CoverDisc,
-            VizKind::CoverDisc => VizKind::Off,
+            VizKind::Discman => VizKind::Off,
             VizKind::Off => VizKind::Spectrum,
         }
     }
 
-    /// A disc drawing that `cover = spin` makes redundant (discman,
-    /// coverdisc).
+    /// A disc drawing that `cover = spin` makes redundant (the discman).
     pub fn is_disc(self) -> bool {
-        matches!(self, VizKind::Discman | VizKind::CoverDisc)
+        self == VizKind::Discman
     }
 
-    /// The `v` cycle, skipping discman and coverdisc when `skip_discs`
-    /// (cover = spin).
+    /// The `v` cycle, skipping the discman when `skip_discs` (cover = spin).
     pub fn next_allowed(self, skip_discs: bool) -> Self {
         let mut k = self.next();
         while skip_discs && k.is_disc() {
@@ -68,7 +61,7 @@ impl VizKind {
     }
 
     /// `self` if allowed, otherwise the next allowed visualizer in the cycle
-    /// (used when the cover switches to spin while a disc kind is active).
+    /// (used when the cover switches to spin while the discman is active).
     /// `Off` is skipped too, so a visualizer stays on screen.
     pub fn allowed(self, skip_discs: bool) -> Self {
         if skip_discs && self.is_disc() {
@@ -88,21 +81,29 @@ impl VizKind {
             VizKind::Vu => "vu",
             VizKind::Scope => "scope",
             VizKind::Discman => "discman",
-            VizKind::CoverDisc => "coverdisc",
             VizKind::Off => "off",
         }
     }
 
+    /// The kind for a config name, `None` for an unknown one. The removed
+    /// cover disc visualizer (`coverdisc`) is unknown too, so an old config
+    /// naming it starts with the default (see [`VizKind::from_config`]).
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "spectrum" => Some(VizKind::Spectrum),
             "vu" => Some(VizKind::Vu),
             "scope" => Some(VizKind::Scope),
             "disc" | "discman" | "cd" => Some(VizKind::Discman),
-            "coverdisc" | "cover-disc" | "cover_disc" => Some(VizKind::CoverDisc),
             "off" | "none" => Some(VizKind::Off),
             _ => None,
         }
+    }
+
+    /// The startup visualizer for the config value `s`: the named kind, or
+    /// the default (spectrum) for an unknown name, such as the removed
+    /// `coverdisc`.
+    pub fn from_config(s: &str) -> Self {
+        Self::from_name(s).unwrap_or(VizKind::Spectrum)
     }
 }
 
@@ -268,15 +269,6 @@ impl VizState {
             VizKind::Vu => self.render_vu(area, buf, theme, info.playing),
             VizKind::Scope => self.render_scope(area, buf, theme),
             VizKind::Discman => self.render_discman(area, buf, theme, info),
-            // Without a cover: the drawn disc, sized to the whole pane.
-            VizKind::CoverDisc => draw_disc(
-                buf,
-                theme,
-                area,
-                self.angle,
-                self.is_spinning(),
-                info.cell_ratio,
-            ),
             VizKind::Off => {}
         }
     }
@@ -734,18 +726,23 @@ mod tests {
     }
 
     #[test]
-    fn cycle_and_names_include_the_cover_disc() {
-        assert_eq!(VizKind::Discman.next(), VizKind::CoverDisc);
-        assert_eq!(VizKind::CoverDisc.next(), VizKind::Off);
+    fn cycle_and_names() {
+        assert_eq!(VizKind::Discman.next(), VizKind::Off);
         assert_eq!(VizKind::Off.next(), VizKind::Spectrum);
         assert_eq!(VizKind::from_name("off"), Some(VizKind::Off));
         assert_eq!(VizKind::Scope.next_allowed(true), VizKind::Off);
         assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
         assert_eq!(VizKind::Discman.allowed(true), VizKind::Spectrum);
         assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
-        assert_eq!(VizKind::CoverDisc.name(), "coverdisc");
-        assert_eq!(VizKind::from_name("coverdisc"), Some(VizKind::CoverDisc));
-        assert_eq!(VizKind::from_name("CoverDisc"), Some(VizKind::CoverDisc));
+        assert_eq!(VizKind::from_name("Discman"), Some(VizKind::Discman));
+        // The removed cover disc visualizer is an unknown name; the config
+        // falls back to the default for it.
+        for old in ["coverdisc", "cover-disc", "cover_disc", "CoverDisc"] {
+            assert_eq!(VizKind::from_name(old), None, "{old}");
+            assert_eq!(VizKind::from_config(old), VizKind::Spectrum, "{old}");
+        }
+        assert_eq!(VizKind::from_config("scope"), VizKind::Scope);
+        assert_eq!(VizKind::from_config("nonsense"), VizKind::Spectrum);
         // Every kind is reached from Spectrum and comes back.
         let mut k = VizKind::Spectrum;
         let mut seen = Vec::new();
@@ -757,17 +754,17 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 5);
     }
 
     #[test]
     fn v_cycle_order_and_skip() {
         use VizKind::*;
-        let order = [Spectrum, Vu, Scope, Discman, CoverDisc, Off];
+        let order = [Spectrum, Vu, Scope, Discman, Off];
         for (i, k) in order.iter().enumerate() {
             assert_eq!(k.next(), order[(i + 1) % order.len()]);
         }
-        // Skipping the discs jumps over both of them, never lands on one.
+        // Skipping the disc jumps over the discman, never lands on it.
         let skipped: Vec<VizKind> = {
             let mut k = Spectrum;
             let mut v = Vec::new();
@@ -782,7 +779,7 @@ mod tests {
             assert!(!k.next_allowed(true).is_disc());
             assert_eq!(k.next_allowed(false), k.next());
         }
-        assert!(Discman.is_disc() && CoverDisc.is_disc());
+        assert!(Discman.is_disc());
         assert!(!Off.is_disc() && !Vu.is_disc());
         // allowed(): untouched unless a disc kind is skipped.
         for k in order {
@@ -792,7 +789,6 @@ mod tests {
             }
         }
         assert_eq!(Discman.allowed(true), Spectrum);
-        assert_eq!(CoverDisc.allowed(true), Spectrum);
         assert_eq!(Off.allowed(true), Off);
         assert_eq!(Discman.allowed(false), Discman);
         assert_eq!(VizKind::from_name("none"), Some(Off));
@@ -912,7 +908,7 @@ mod tests {
 
     #[test]
     fn spin_stands_while_not_playing() {
-        let mut v = VizState::new(VizKind::CoverDisc);
+        let mut v = VizState::new(VizKind::Discman);
         for _ in 0..30 {
             v.advance_spin(0.033, false);
         }
@@ -922,7 +918,7 @@ mod tests {
 
     #[test]
     fn spin_eases_in_and_out() {
-        let mut v = VizState::new(VizKind::CoverDisc);
+        let mut v = VizState::new(VizKind::Discman);
         // The first step after start turns less than a full-speed step.
         v.advance_spin(0.05, true);
         let first = v.angle();

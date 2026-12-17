@@ -1,4 +1,5 @@
-//! The spinning cover disc in kitty mode (plan step V4).
+//! The spinning cover disc (`c` spin mode) in kitty mode (plan step V4).
+//! Only the cover box draws it; no visualizer shows the cover.
 //!
 //! [`FRAMES`] pre-rotated RGBA pictures (transparent hole and surroundings,
 //! so a theme change needs no new upload), each its own image ID with a
@@ -523,7 +524,7 @@ impl KittyDisc {
     }
 
     /// Delete every frame and forget pending work (cover change, disc
-    /// removal, renderer or visualizer change, exit).
+    /// removal, cover mode or renderer change, exit).
     pub fn clear(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         self.drop_set();
         self.write_deletes(out)?;

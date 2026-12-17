@@ -260,8 +260,9 @@ pub struct Config {
     pub theme: String,
     /// Startup volume, 0-100.
     pub volume: u8,
-    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" |
-    /// "coverdisc" | "off".
+    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" | "off".
+    /// An unknown name (the removed "coverdisc" included) loads as is and
+    /// starts the default visualizer.
     pub visualizer: String,
     /// Serve the MPRIS D-Bus interface (media keys, playerctl).
     pub mpris: bool,
@@ -480,8 +481,9 @@ const KEY_COMMENTS: [(&str, &str, &[&str]); 13] = [
     ("volume", "+ / -", &[]),
     (
         "visualizer",
-        "v: spectrum | vu | scope | discman | coverdisc | off",
+        "v: spectrum | vu | scope | discman | off",
         &[
+            "v: spectrum | vu | scope | discman | coverdisc | off",
             "spectrum | vu | scope | discman",
             "spectrum | vu | scope | discman | coverdisc",
             "spectrum | vu | scope | discman | coverdisc | off",
@@ -903,7 +905,8 @@ mod tests {
         assert!(src.contains("lyrics = \"off\" "));
         assert!(src.contains("cover = \"static\" "));
         assert!(src.contains("visualizer = \"spectrum\" "));
-        assert!(src.contains("| coverdisc | off\n"));
+        assert!(src.contains("# v: spectrum | vu | scope | discman | off\n"));
+        assert!(!src.contains("coverdisc"));
         assert!(src.contains("cover_renderer = \"auto\" "));
         assert!(src.contains("# C: auto | kitty | quarterblock | halfblock | braille | ascii\n"));
         assert!(!src.contains("# A:"));
@@ -1089,6 +1092,42 @@ repeat = \"disc\"
         assert_eq!(c.device, "/dev/sr0");
     }
 
+    #[test]
+    fn an_old_coverdisc_visualizer_loads_and_is_rewritten_on_change() {
+        let tmp = TempDir::new("coverdisc");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "visualizer = \"coverdisc\" # v: spectrum | vu | scope | discman | coverdisc | off\n\
+             volume = 7\n",
+        )
+        .unwrap();
+        // No parse error: the other keys keep their values.
+        let c = Config::load_from(&path);
+        assert_eq!(c.volume, 7);
+        assert_eq!(c.visualizer, "coverdisc");
+        assert_eq!(
+            crate::ui::viz::VizKind::from_config(&c.visualizer),
+            crate::ui::viz::VizKind::Spectrum
+        );
+        // Once the visualizer changes, the real name and the current comment
+        // are written.
+        let prev = c.settings();
+        let now = Settings {
+            visualizer: "vu".into(),
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            "visualizer = \"vu\"         # v: spectrum | vu | scope | discman | off\n\
+             volume = 7\n"
+        );
+        assert!(!after.contains("coverdisc"));
+    }
+
     /// A config as the older versions wrote it, with the stale comments.
     const STALE_FILE: &str = "theme = \"hifi\"  # t\n\
         visualizer = \"spectrum\" # v: spectrum | vu | scope | discman | coverdisc\n\
@@ -1115,7 +1154,7 @@ repeat = \"disc\"
         assert_eq!(
             after,
             "theme = \"hifi\"  # t\n\
-             visualizer = \"scope\"      # v: spectrum | vu | scope | discman | coverdisc | off\n\
+             visualizer = \"scope\"      # v: spectrum | vu | scope | discman | off\n\
              lyrics = \"split\"          # l: off | split | full; lookups happen only while shown\n\
              cover = \"off\"             # c: static | spin | off; off also means nothing is downloaded\n\
              cover_renderer = \"kitty\"  # C: auto | kitty | quarterblock | halfblock | braille | ascii\n"

@@ -1,4 +1,5 @@
-//! Cover disc geometry and the rotated sampler (plan step V2).
+//! Geometry and rotated sampler of the spinning cover disc (`c` spin mode,
+//! plan step V2).
 //!
 //! The disc is the cover's centre square with a circle cut out of it: the
 //! circle touches the square's sides, a centre hole in a real CD's
@@ -28,7 +29,7 @@ pub const HUB_RADIUS: f32 = 0.30;
 pub const HUB_RGB: Rgb = [200, 202, 208];
 
 /// The box the disc is drawn into: the largest pixel-square box in the
-/// visualizer's inner `area`, given `cell_ratio` = cell height / width.
+/// cover box's inner `area`, given `cell_ratio` = cell height / width.
 pub fn disc_rect(area: Rect, cell_ratio: f64) -> Rect {
     fit_square(area, cell_ratio)
 }
