@@ -1,21 +1,26 @@
-//! All rendering. The layout: now-playing + visualizer on the left, track list
-//! on the right, one status line at the bottom, overlays on top.
+//! All rendering. The layout comes from [`layout::plan`]: now-playing and a
+//! lower-left pane (cover box, visualizer, lyrics or empty) on the left, track
+//! list and/or lyrics on the right, one status line at the bottom, overlays on
+//! top.
 
 pub mod cover;
 pub mod kitty;
 pub mod kitty_disc;
+pub mod layout;
 pub mod lyrics;
 pub mod platformer;
 pub mod viz;
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{App, RipPanel};
+use crate::app::{App, Focus, RipPanel};
 use crate::cd::DriveState;
+use crate::config::CoverView;
 use crate::player::State;
 use crate::rip;
 use crate::theme::Theme;
@@ -57,9 +62,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn block<'a>(theme: &Theme, title: String) -> Block<'a> {
+    block_colored(theme, title, theme.border)
+}
+
+/// Like [`block`], with an explicit border colour (the focus border).
+fn block_colored<'a>(theme: &Theme, title: String, border: Color) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(theme.border))
+        .border_style(Style::new().fg(border))
         .title(Span::styled(
             title,
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -75,13 +85,19 @@ fn draw_main(
     prev_square: Option<Rect>,
     prev_disc_square: Option<Rect>,
 ) {
-    let right_w = crate::app::right_column_width(area.width, app.lyrics_on);
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(right_w)]).areas(area);
-    let [np, vz] = Layout::vertical([Constraint::Length(8), Constraint::Min(4)]).areas(left);
+    app.main_area = area;
+    let plan = layout::plan(&app.layout_input());
 
-    draw_now_playing(f, app, theme, np);
-    if app.lyrics_on {
+    // The focus border only means something while both panes are visible.
+    let both = plan.tracks_and_lyrics();
+    let tracks_border = pane_border(theme, both && app.focus == Focus::Tracks);
+    let lyrics_border = pane_border(theme, both && app.focus == Focus::Lyrics);
+
+    draw_now_playing(f, app, theme, plan.now_playing);
+    if let Some(r) = plan.tracks {
+        draw_tracks(f, app, theme, r, tracks_border);
+    }
+    if let Some(r) = plan.lyrics {
         let now = std::time::Instant::now();
         let dt = app
             .lyrics_last_draw
@@ -89,42 +105,71 @@ fn draw_main(
             .unwrap_or(0.0);
         app.lyrics_last_draw = Some(now);
         let pos_ms = app.lyrics_pos_ms();
-        lyrics::draw(f, &mut app.lyrics_view, theme, right, pos_ms, dt);
-    } else {
-        draw_tracks(f, app, theme, right);
+        lyrics::draw(f, &mut app.lyrics_view, theme, r, pos_ms, dt);
+        // The lyrics pane draws its own (normal) border; repaint it for focus.
+        if lyrics_border != theme.border {
+            recolor_border(f.buffer_mut(), r, lyrics_border);
+        }
     }
-
-    // Lower-left pane: cover box and visualizer (plan 3.3). The cover disc
-    // already shows the picture, so it hides the cover box and takes the
-    // whole pane.
-    let cover_disc = app.viz.kind == viz::VizKind::CoverDisc;
-    let (cover_area, viz_area) = split_lower(
-        vz,
-        cover_box_shown(app.cover_on, app.viz.kind),
-        app.cell_ratio,
-    );
-    if let Some(ca) = cover_area {
-        draw_cover(f, app, theme, ca, prev_square);
+    if let Some(ca) = plan.cover {
+        draw_cover(f, app, theme, ca, prev_square, prev_disc_square);
     }
-    if let Some(va) = viz_area {
+    if let Some(va) = plan.visualizer {
         let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
         let inner = vb.inner(va);
         f.render_widget(vb, va);
-        if cover_disc && app.cover.picture().is_some() {
+        if app.viz.kind == viz::VizKind::CoverDisc && app.cover.picture().is_some() {
             draw_cover_disc(f, app, theme, inner, prev_disc_square);
         } else {
             let info = app.now_info();
             app.viz.render(inner, f.buffer_mut(), theme, info);
         }
     }
+    if let Some(ea) = plan.empty {
+        f.render_widget(block(theme, String::new()), ea);
+    }
 }
 
-/// The cover disc visualizer with a picture (V1–V4). `inner` is the
-/// visualizer's inner area; `prev_disc_square` is where the kitty disc went
+/// Border colour of a pane: the accent when it has the focus.
+fn pane_border(theme: &Theme, focused: bool) -> Color {
+    if focused {
+        theme.accent
+    } else {
+        theme.border
+    }
+}
+
+/// Repaint the frame of `area` (the rounded-border glyphs only, so a title
+/// on the top edge keeps its own colour) with `color`.
+fn recolor_border(buf: &mut Buffer, area: Rect, color: Color) {
+    let area = area.intersection(buf.area);
+    if area.width < 2 || area.height < 2 {
+        return;
+    }
+    let is_frame = |sym: &str| matches!(sym, "╭" | "╮" | "╰" | "╯" | "─" | "│");
+    let mut paint = |x: u16, y: u16| {
+        let cell = &mut buf[(x, y)];
+        if is_frame(cell.symbol()) {
+            cell.set_fg(color);
+        }
+    };
+    for x in area.left()..area.right() {
+        paint(x, area.top());
+        paint(x, area.bottom() - 1);
+    }
+    for y in area.top()..area.bottom() {
+        paint(area.left(), y);
+        paint(area.right() - 1, y);
+    }
+}
+
+/// The spinning cover disc with a picture (V1–V4), for the cover disc
+/// visualizer and for the cover box in [`CoverView::Spin`]. `inner` is the
+/// pane's inner area; `prev_disc_square` is where the kitty disc went
 /// last frame (its frames are made for that size). Kitty draws the frame for
 /// the current angle once one is uploaded; until then, and in the other
-/// modes, the braille/ASCII spin is drawn. Without a picture the caller uses
-/// `VizState::render`, which draws `viz::draw_disc()`.
+/// modes, the braille/ASCII spin is drawn. Without a picture the caller draws
+/// `viz::draw_disc()` instead.
 fn draw_cover_disc(
     f: &mut Frame,
     app: &mut App,
@@ -162,46 +207,40 @@ fn draw_cover_disc(
     }
 }
 
-/// Whether the lower-left pane gets a separate cover box: only with the
-/// cover on and a visualizer other than the cover disc, which already shows
-/// the picture (plan 3.3, V5).
-fn cover_box_shown(cover_on: bool, kind: viz::VizKind) -> bool {
-    cover_on && kind != viz::VizKind::CoverDisc
-}
-
-/// Least width the visualizer needs to stay beside the cover box.
-const MIN_VIZ_WIDTH: u16 = 20;
-
-/// Split the lower-left pane into (cover box, visualizer). With the cover off
-/// the visualizer gets all of it. With the cover on, the box is as wide as a
-/// square of the pane's inner height (plus borders); the visualizer sits
-/// beside it if at least [`MIN_VIZ_WIDTH`] columns remain, otherwise the
-/// cover takes the whole pane.
-fn split_lower(area: Rect, cover_on: bool, cell_ratio: f64) -> (Option<Rect>, Option<Rect>) {
-    if !cover_on {
-        return (None, Some(area));
-    }
-    let ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
-        cell_ratio
-    } else {
-        2.0
-    };
-    let inner_h = area.height.saturating_sub(2);
-    let want = (inner_h as f64 * ratio).round().min(u16::MAX as f64) as u16;
-    let cover_w = want.saturating_add(2).min(area.width);
-    if area.width - cover_w >= MIN_VIZ_WIDTH {
-        let [c, v] =
-            Layout::horizontal([Constraint::Length(cover_w), Constraint::Min(0)]).areas(area);
-        (Some(c), Some(v))
-    } else {
-        (Some(area), None)
-    }
-}
-
-/// The cover box. `prev_square` is where the kitty cover went last frame:
-/// the upload is made for that size, so it is drawn once that upload is done.
-fn draw_cover(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_square: Option<Rect>) {
+/// The cover box: the static picture, or the spinning cover disc in
+/// [`CoverView::Spin`]. `prev_square` / `prev_disc_square` are where the kitty
+/// cover / cover disc went last frame: the uploads are made for that size, so
+/// they are drawn once that upload is done.
+fn draw_cover(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    prev_square: Option<Rect>,
+    prev_disc_square: Option<Rect>,
+) {
     let mode = app.cover_mode();
+    if app.cover_view == CoverView::Spin {
+        let b = block(theme, format!(" ◫ COVER · spin · {} ", mode.label()));
+        let inner = b.inner(area);
+        f.render_widget(b, area);
+        if app.cover.picture().is_some() {
+            draw_cover_disc(f, app, theme, inner, prev_disc_square);
+        } else {
+            // No picture (yet): the drawn disc, round, still turning.
+            let square = cover::disc::disc_rect(inner.intersection(f.area()), app.cell_ratio);
+            let (angle, spinning) = (app.viz.angle(), app.viz.is_spinning());
+            viz::draw_disc(
+                f.buffer_mut(),
+                theme,
+                square,
+                angle,
+                spinning,
+                app.cell_ratio,
+            );
+        }
+        return;
+    }
     let b = block(theme, format!(" ◫ COVER · {} ", mode.label()));
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -373,12 +412,13 @@ fn draw_now_playing(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(flags)), l_flags);
 }
 
-fn draw_tracks(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
+fn draw_tracks(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, border: Color) {
     let Some(disc) = app.disc.clone() else { return };
     let n_audio = disc.audio_indices().len();
-    let b = block(
+    let b = block_colored(
         theme,
         format!(" TRACKS ({} · {}) ", n_audio, fmt_time(disc.total_secs())),
+        border,
     );
     let inner_w = b.inner(area).width as usize;
     let items: Vec<ListItem> = disc
@@ -504,6 +544,19 @@ fn centered_text(f: &mut Frame, theme: &Theme, y: u16, bounds: Rect, text: &str,
     );
 }
 
+/// The key hints on the left of the status line.
+fn status_hint(lyrics_on: bool, both_panes: bool) -> &'static str {
+    match (lyrics_on, both_panes) {
+        (false, _) => {
+            "  ␣ play   n/p track   l lyrics   c cover   R rip   v viz   t theme   ? keys"
+        }
+        (true, false) => {
+            "  ␣ play   n/p track   ↑↓ scroll   [/] sync   l lyrics   c cover   ? keys"
+        }
+        (true, true) => "  ␣ play   ↑↓ scroll   Tab pane   l lyrics   c cover   ? keys",
+    }
+}
+
 fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let left = Line::from(vec![
         Span::styled(
@@ -514,11 +567,10 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if app.lyrics_on {
-                "  ␣ play   n/p track   ↑↓ scroll   [/] sync   l tracks   ? keys"
-            } else {
-                "  ␣ play   n/p track   l lyrics   a cover   R rip   v viz   t theme   ? keys"
-            },
+            status_hint(
+                app.lyrics_mode.is_on(),
+                layout::plan(&app.layout_input()).tracks_and_lyrics(),
+            ),
             Style::new().fg(theme.dim),
         ),
     ]);
@@ -727,44 +779,42 @@ fn draw_rip(f: &mut Frame, theme: &Theme, panel: &RipPanel, area: Rect, tick: u6
     }
 }
 
+/// The key help: two columns of (key, description).
+const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("space", "play / pause", "s", "shuffle on/off"),
+    ("enter", "play selected track", "r", "repeat off/track/disc"),
+    ("x", "stop", "t", "next theme"),
+    (
+        "n / p",
+        "next / previous track",
+        "v",
+        "visualizer (incl. off)",
+    ),
+    ("↑ / ↓", "select track / scroll", "e", "eject / close tray"),
+    ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
+    ("< / >", "seek ±30 s", "?", "toggle this help"),
+    ("+ / -", "volume up / down", "q", "quit"),
+    (
+        "u",
+        "resume saved position",
+        "R",
+        "rip disc (audio/game/movie)",
+    ),
+    ("m", "look metadata up again", "D", "demo: cycle disc type"),
+    (
+        "l",
+        "lyrics off/split/full",
+        "[ / ]",
+        "lyrics sync -/+ 0.25 s",
+    ),
+    ("PgUp/Dn", "scroll a page", "Home/End", "top / bottom"),
+    ("c", "cover static/spin/off", "A", "cover / disc renderer"),
+    ("Tab", "tracks / lyrics focus", "", ""),
+];
+
 fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
-    const ROWS: &[(&str, &str, &str, &str)] = &[
-        ("space", "play / pause", "s", "shuffle on/off"),
-        ("enter", "play selected track", "r", "repeat off/track/disc"),
-        ("x", "stop", "t", "next theme"),
-        (
-            "n / p",
-            "next / previous track",
-            "v",
-            "visualizer / cover disc",
-        ),
-        ("↑ / ↓", "select track / scroll", "e", "eject / close tray"),
-        ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
-        ("< / >", "seek ±30 s", "?", "toggle this help"),
-        ("+ / -", "volume up / down", "q", "quit"),
-        (
-            "c",
-            "resume saved position",
-            "R",
-            "rip disc (audio/game/movie)",
-        ),
-        ("m", "look metadata up again", "D", "demo: cycle disc type"),
-        (
-            "l",
-            "track list / lyrics",
-            "[ / ]",
-            "lyrics sync -/+ 0.25 s",
-        ),
-        (
-            "PgUp/Dn",
-            "scroll lyrics a page",
-            "Home/End",
-            "lyrics top / bottom",
-        ),
-        ("a", "cover on / off", "A", "cover / disc renderer"),
-    ];
     let w = 72.min(area.width.saturating_sub(2));
-    let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let h = (HELP_ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -775,7 +825,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
     let b = block(theme, " KEYS ".into());
     let key_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::default()];
-    for (k1, d1, k2, d2) in ROWS {
+    for (k1, d1, k2, d2) in HELP_ROWS {
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(format!("{k1:<8}"), key_style),
@@ -803,54 +853,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cover_off_leaves_the_whole_pane_to_the_visualizer() {
-        let area = Rect::new(0, 8, 60, 12);
-        assert_eq!(split_lower(area, false, 2.0), (None, Some(area)));
-    }
-
-    #[test]
-    fn cover_and_visualizer_side_by_side_when_wide_enough() {
-        // 10 inner rows at ratio 2 -> 20 columns + 2 borders.
-        let area = Rect::new(0, 8, 60, 12);
-        let (c, v) = split_lower(area, true, 2.0);
-        assert_eq!(c, Some(Rect::new(0, 8, 22, 12)));
-        assert_eq!(v, Some(Rect::new(22, 8, 38, 12)));
-        // Exactly 20 columns left still fits.
-        let area = Rect::new(0, 0, 42, 12);
-        let (_, v) = split_lower(area, true, 2.0);
-        assert_eq!(v.map(|v| v.width), Some(20));
-    }
-
-    #[test]
-    fn cover_takes_the_pane_when_the_visualizer_would_be_too_narrow() {
-        let area = Rect::new(0, 0, 41, 12);
-        assert_eq!(split_lower(area, true, 2.0), (Some(area), None));
-        // A huge ratio never overflows the pane.
-        assert_eq!(split_lower(area, true, 1e9), (Some(area), None));
-    }
-
-    #[test]
-    fn the_cover_disc_hides_the_cover_box_and_takes_the_whole_pane() {
-        use viz::VizKind;
-        let area = Rect::new(0, 8, 60, 12);
-        assert!(!cover_box_shown(true, VizKind::CoverDisc));
-        assert!(!cover_box_shown(false, VizKind::CoverDisc));
-        assert_eq!(
-            split_lower(area, cover_box_shown(true, VizKind::CoverDisc), 2.0),
-            (None, Some(area))
-        );
-        for kind in [
-            VizKind::Spectrum,
-            VizKind::Vu,
-            VizKind::Scope,
-            VizKind::Discman,
-        ] {
-            assert!(cover_box_shown(true, kind), "{kind:?}");
-            assert!(!cover_box_shown(false, kind), "{kind:?}");
-        }
-    }
+    use ratatui::widgets::Widget;
 
     #[test]
     fn the_disc_square_is_round_inside_the_whole_pane() {
@@ -864,12 +867,85 @@ mod tests {
     }
 
     #[test]
-    fn bad_cell_ratio_falls_back_to_two() {
-        let area = Rect::new(0, 0, 80, 12);
-        assert_eq!(split_lower(area, true, 0.0), split_lower(area, true, 2.0));
-        assert_eq!(
-            split_lower(area, true, f64::NAN),
-            split_lower(area, true, 2.0)
-        );
+    fn the_focus_border_is_the_accent_only_when_focused() {
+        let t = crate::theme::builtins().remove(0);
+        assert_eq!(pane_border(&t, true), t.accent);
+        assert_eq!(pane_border(&t, false), t.border);
+    }
+
+    #[test]
+    fn recolor_border_paints_the_frame_but_not_title_or_inside() {
+        let area = Rect::new(2, 1, 12, 5);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 8));
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title("ab")
+            .render(area, &mut buf);
+        buf.set_string(4, 3, "x", Style::new().fg(Color::Red));
+        let marker = Color::Rgb(1, 2, 3);
+        recolor_border(&mut buf, area, marker);
+        for x in area.left()..area.right() {
+            if (x, area.top()) == (3, 1) || (x, area.top()) == (4, 1) {
+                // The title letters keep their colour.
+                assert_ne!(buf[(x, area.top())].fg, marker);
+            } else {
+                assert_eq!(buf[(x, area.top())].fg, marker, "top x={x}");
+            }
+            assert_eq!(buf[(x, area.bottom() - 1)].fg, marker, "bottom x={x}");
+        }
+        for y in area.top()..area.bottom() {
+            assert_eq!(buf[(area.left(), y)].fg, marker);
+            assert_eq!(buf[(area.right() - 1, y)].fg, marker);
+        }
+        assert_eq!(buf[(4, 3)].fg, Color::Red);
+        // Outside the area nothing changed.
+        assert_ne!(buf[(1, 1)].fg, marker);
+    }
+
+    #[test]
+    fn recolor_border_ignores_a_degenerate_area() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 5));
+        recolor_border(&mut buf, Rect::new(1, 1, 1, 1), Color::Red);
+        recolor_border(&mut buf, Rect::new(9, 9, 4, 4), Color::Red);
+    }
+
+    #[test]
+    fn the_help_rows_fit_the_popup_columns() {
+        for (k1, d1, k2, d2) in HELP_ROWS {
+            assert!(k1.chars().count() <= 8, "{k1}");
+            assert!(d1.chars().count() <= 23, "{d1}");
+            assert!(k2.chars().count() <= 9, "{k2}");
+            // 72 wide popup: 2 border + 2 pad + 8 + 23 + 9 + description.
+            assert!(d2.chars().count() <= 28, "{d2}");
+        }
+    }
+
+    #[test]
+    fn the_help_names_the_new_keys() {
+        let key = |k: &str| HELP_ROWS.iter().any(|r| r.0 == k || r.2 == k);
+        assert!(key("c") && key("u") && key("Tab") && key("l"));
+        assert!(!key("a"), "a is free now");
+        let text = |k: &str| {
+            HELP_ROWS
+                .iter()
+                .find_map(|r| (r.0 == k).then_some(r.1))
+                .unwrap()
+        };
+        assert!(text("c").contains("static") && text("c").contains("spin"));
+        assert!(text("u").contains("resume"));
+        assert!(HELP_ROWS.iter().any(|r| r.3.contains("off")));
+    }
+
+    #[test]
+    fn the_status_hints_use_c_for_the_cover_and_fit_80_columns() {
+        for (lyrics, both) in [(false, false), (true, false), (true, true)] {
+            let h = status_hint(lyrics, both);
+            assert!(h.contains("c cover"), "{h}");
+            assert!(!h.contains("a cover"), "{h}");
+            assert!(h.chars().count() + 8 <= 90, "{h}");
+        }
+        assert!(status_hint(true, true).contains("Tab"));
+        assert!(!status_hint(true, false).contains("Tab"));
+        assert!(!status_hint(false, false).contains("resume"));
     }
 }

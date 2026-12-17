@@ -110,6 +110,141 @@ impl CoverRenderer {
     }
 }
 
+/// A config value that may be an old-style boolean or a new-style string
+/// (`cover = true` / `cover = "spin"`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BoolOrString {
+    Bool(bool),
+    Str(String),
+}
+
+/// The lyrics display step, cycled by `l` (plan "l cycle"). Stored in the
+/// config as `lyrics = "off" | "split" | "full"`; old `true` reads as
+/// `Full`, old `false` as `Off`, an unknown string as `Off`.
+///
+/// - `Split`: lyrics under the track list in the right column (only offered
+///   when `ui::layout::split_available` says there is room).
+/// - `Full`: lyrics take the whole right column.
+///
+/// When the lower-left pane is empty (cover off, visualizer off) the lyrics
+/// are drawn there instead, and `Split` and `Full` mean the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(from = "BoolOrString")]
+pub enum LyricsMode {
+    #[default]
+    Off,
+    Split,
+    Full,
+}
+
+impl From<BoolOrString> for LyricsMode {
+    fn from(v: BoolOrString) -> Self {
+        match v {
+            BoolOrString::Bool(true) => LyricsMode::Full,
+            BoolOrString::Bool(false) => LyricsMode::Off,
+            BoolOrString::Str(s) => LyricsMode::from_name(&s).unwrap_or_default(),
+        }
+    }
+}
+
+impl LyricsMode {
+    /// The `l` cycle off → split → full → off; `Split` is skipped (off →
+    /// full) when `split_available` is false.
+    pub fn next(self, split_available: bool) -> Self {
+        match self {
+            LyricsMode::Off if split_available => LyricsMode::Split,
+            LyricsMode::Off => LyricsMode::Full,
+            LyricsMode::Split => LyricsMode::Full,
+            LyricsMode::Full => LyricsMode::Off,
+        }
+    }
+
+    /// Lyrics shown in any placement; lookups happen only while this holds.
+    pub fn is_on(self) -> bool {
+        self != LyricsMode::Off
+    }
+
+    /// Name shown in the status line; also the value written to the config.
+    pub fn label(self) -> &'static str {
+        match self {
+            LyricsMode::Off => "off",
+            LyricsMode::Split => "split",
+            LyricsMode::Full => "full",
+        }
+    }
+
+    /// Case-insensitive inverse of [`LyricsMode::label`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(LyricsMode::Off),
+            "split" => Some(LyricsMode::Split),
+            "full" => Some(LyricsMode::Full),
+            _ => None,
+        }
+    }
+}
+
+/// What the cover box shows, cycled by `c`: the static picture, the
+/// picture on a spinning disc, or nothing. Stored in the config as
+/// `cover = "static" | "spin" | "off"`; old `true` reads as `Static`, old
+/// `false` as `Off`, an unknown string as `Static`. `Off` also means nothing
+/// is downloaded. The renderer (kitty / braille / ascii) is separate:
+/// `cover_renderer` and `ui::cover::CoverMode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+#[serde(from = "BoolOrString")]
+pub enum CoverView {
+    #[default]
+    Static,
+    Spin,
+    Off,
+}
+
+impl From<BoolOrString> for CoverView {
+    fn from(v: BoolOrString) -> Self {
+        match v {
+            BoolOrString::Bool(true) => CoverView::Static,
+            BoolOrString::Bool(false) => CoverView::Off,
+            BoolOrString::Str(s) => CoverView::from_name(&s).unwrap_or_default(),
+        }
+    }
+}
+
+impl CoverView {
+    /// The `c` cycle static → spin → off → static.
+    pub fn next(self) -> Self {
+        match self {
+            CoverView::Static => CoverView::Spin,
+            CoverView::Spin => CoverView::Off,
+            CoverView::Off => CoverView::Static,
+        }
+    }
+
+    /// Cover shown in some form (and downloaded).
+    pub fn is_on(self) -> bool {
+        self != CoverView::Off
+    }
+
+    /// Name shown in the status line; also the value written to the config.
+    pub fn label(self) -> &'static str {
+        match self {
+            CoverView::Static => "static",
+            CoverView::Spin => "spin",
+            CoverView::Off => "off",
+        }
+    }
+
+    /// Case-insensitive inverse of [`CoverView::label`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "static" => Some(CoverView::Static),
+            "spin" => Some(CoverView::Spin),
+            "off" => Some(CoverView::Off),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -119,7 +254,8 @@ pub struct Config {
     pub theme: String,
     /// Startup volume, 0-100.
     pub volume: u8,
-    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" | "coverdisc".
+    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" |
+    /// "coverdisc" | "off".
     pub visualizer: String,
     /// Serve the MPRIS D-Bus interface (media keys, playerctl).
     pub mpris: bool,
@@ -132,10 +268,12 @@ pub struct Config {
     pub shuffle: bool,
     /// Repeat mode: "off" | "track" | "disc".
     pub repeat: Repeat,
-    /// Lyrics pane shown; lookups happen only while it is shown.
-    pub lyrics: bool,
-    /// Cover shown; false also means nothing is downloaded.
-    pub cover: bool,
+    /// Lyrics step: "off" | "split" | "full" (old `true` / `false` accepted);
+    /// lookups happen only while lyrics are shown.
+    pub lyrics: LyricsMode,
+    /// Cover view: "static" | "spin" | "off" (old `true` / `false`
+    /// accepted); "off" also means nothing is downloaded.
+    pub cover: CoverView,
     /// Cover renderer: "auto" | "kitty" | "braille" | "ascii".
     pub cover_renderer: CoverRenderer,
     /// Global lyrics sync offset in milliseconds, added to the playback
@@ -156,8 +294,8 @@ impl Default for Config {
             paranoia: "off".into(),
             shuffle: false,
             repeat: Repeat::Off,
-            lyrics: false,
-            cover: true,
+            lyrics: LyricsMode::Off,
+            cover: CoverView::Static,
             cover_renderer: CoverRenderer::Auto,
             lyrics_offset_ms: 0,
         }
@@ -170,6 +308,8 @@ impl Default for Config {
 ///   `theme::find_theme` matches exactly on the next start;
 /// - `visualizer`: `VizKind::name()`;
 /// - `volume`: 0-100;
+/// - `lyrics`: `LyricsMode::label`;
+/// - `cover`: `CoverView::label`;
 /// - `cover_renderer`: `CoverRenderer::label`.
 ///
 /// `lyrics_offset_ms` is absent too: it is set by hand only.
@@ -183,8 +323,8 @@ pub struct Settings {
     pub visualizer: String,
     pub shuffle: bool,
     pub repeat: Repeat,
-    pub lyrics: bool,
-    pub cover: bool,
+    pub lyrics: LyricsMode,
+    pub cover: CoverView,
     pub cover_renderer: CoverRenderer,
 }
 
@@ -306,10 +446,10 @@ impl Config {
             set_key(&mut doc, "repeat", now.repeat.label());
         }
         if prev.lyrics != now.lyrics {
-            set_key(&mut doc, "lyrics", now.lyrics);
+            set_key(&mut doc, "lyrics", now.lyrics.label());
         }
         if prev.cover != now.cover {
-            set_key(&mut doc, "cover", now.cover);
+            set_key(&mut doc, "cover", now.cover.label());
         }
         if prev.cover_renderer != now.cover_renderer {
             set_key(&mut doc, "cover_renderer", now.cover_renderer.label());
@@ -338,7 +478,7 @@ fn default_file_contents() -> String {
         (
             "visualizer",
             d.visualizer.as_str().into(),
-            "v: spectrum | vu | scope | discman | coverdisc",
+            "v: spectrum | vu | scope | discman | coverdisc | off",
         ),
         ("mpris", d.mpris.into(), "media keys / playerctl over D-Bus"),
         ("rip_dir", d.rip_dir.as_str().into(), "where rips are saved"),
@@ -351,13 +491,13 @@ fn default_file_contents() -> String {
         ("repeat", d.repeat.label().into(), "r: off | track | disc"),
         (
             "lyrics",
-            d.lyrics.into(),
-            "l: lyrics pane shown; lookups happen only while it is shown",
+            d.lyrics.label().into(),
+            "l: off | split | full; lookups happen only while shown",
         ),
         (
             "cover",
-            d.cover.into(),
-            "a: cover shown; false also means nothing is downloaded",
+            d.cover.label().into(),
+            "c: static | spin | off; off also means nothing is downloaded",
         ),
         (
             "cover_renderer",
@@ -438,8 +578,8 @@ mod tests {
         assert_eq!(c.paranoia, "off");
         assert!(!c.shuffle);
         assert_eq!(c.repeat, Repeat::Off);
-        assert!(!c.lyrics);
-        assert!(c.cover);
+        assert_eq!(c.lyrics, LyricsMode::Off);
+        assert_eq!(c.cover, CoverView::Static);
         assert_eq!(c.cover_renderer, CoverRenderer::Auto);
         assert_eq!(c.lyrics_offset_ms, 0);
     }
@@ -450,8 +590,8 @@ mod tests {
             "lyrics = true\ncover = false\ncover_renderer = \"Braille\"\nlyrics_offset_ms = -250",
         )
         .unwrap();
-        assert!(c.lyrics);
-        assert!(!c.cover);
+        assert_eq!(c.lyrics, LyricsMode::Full);
+        assert_eq!(c.cover, CoverView::Off);
         assert_eq!(c.cover_renderer, CoverRenderer::Braille);
         assert_eq!(c.lyrics_offset_ms, -250);
         // An unknown renderer falls back to auto instead of rejecting the file.
@@ -479,6 +619,100 @@ mod tests {
         let c: Config = toml::from_str("repeat = \"sometimes\"\nvolume = 7").unwrap();
         assert_eq!(c.repeat, Repeat::Off);
         assert_eq!(c.volume, 7);
+    }
+
+    #[test]
+    fn old_boolean_lyrics_and_cover_still_load() {
+        let c: Config = toml::from_str("lyrics = true\ncover = true").unwrap();
+        assert_eq!(c.lyrics, LyricsMode::Full);
+        assert_eq!(c.cover, CoverView::Static);
+        let c: Config = toml::from_str("lyrics = false\ncover = false").unwrap();
+        assert_eq!(c.lyrics, LyricsMode::Off);
+        assert_eq!(c.cover, CoverView::Off);
+    }
+
+    #[test]
+    fn string_lyrics_and_cover_parse() {
+        let c: Config = toml::from_str("lyrics = \"Split\"\ncover = \"spin\"").unwrap();
+        assert_eq!(c.lyrics, LyricsMode::Split);
+        assert_eq!(c.cover, CoverView::Spin);
+        let c: Config = toml::from_str("lyrics = \"full\"\ncover = \" OFF \"").unwrap();
+        assert_eq!(c.lyrics, LyricsMode::Full);
+        assert_eq!(c.cover, CoverView::Off);
+        // Unknown strings fall back to the defaults instead of failing.
+        let c: Config =
+            toml::from_str("lyrics = \"half\"\ncover = \"wobble\"\nvolume = 4").unwrap();
+        assert_eq!(c.lyrics, LyricsMode::Off);
+        assert_eq!(c.cover, CoverView::Static);
+        assert_eq!(c.volume, 4);
+        for m in [LyricsMode::Off, LyricsMode::Split, LyricsMode::Full] {
+            assert_eq!(LyricsMode::from_name(m.label()), Some(m));
+        }
+        for v in [CoverView::Static, CoverView::Spin, CoverView::Off] {
+            assert_eq!(CoverView::from_name(v.label()), Some(v));
+        }
+    }
+
+    #[test]
+    fn visualizer_off_loads_and_saves() {
+        let c: Config = toml::from_str("visualizer = \"off\"").unwrap();
+        assert_eq!(c.visualizer, "off");
+        assert_eq!(
+            crate::ui::viz::VizKind::from_name(&c.visualizer),
+            Some(crate::ui::viz::VizKind::Off)
+        );
+        let tmp = TempDir::new("vizoff");
+        let path = tmp.config();
+        Config::ensure_file(&path).unwrap();
+        let prev = Settings::default();
+        let now = Settings {
+            visualizer: "off".into(),
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        assert_eq!(Config::load_from(&path).visualizer, "off");
+    }
+
+    #[test]
+    fn save_changes_rewrites_old_booleans_as_strings() {
+        let tmp = TempDir::new("oldbool");
+        let path = tmp.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "lyrics = true # l\ncover = true # a\n").unwrap();
+        let prev = Config::load_from(&path).settings();
+        assert_eq!(prev.lyrics, LyricsMode::Full);
+        assert_eq!(prev.cover, CoverView::Static);
+        let now = Settings {
+            lyrics: LyricsMode::Split,
+            cover: CoverView::Spin,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "lyrics = \"split\" # l\ncover = \"spin\" # a\n"
+        );
+    }
+
+    #[test]
+    fn lyrics_cycle_skips_split_without_room() {
+        assert_eq!(LyricsMode::Off.next(true), LyricsMode::Split);
+        assert_eq!(LyricsMode::Split.next(true), LyricsMode::Full);
+        assert_eq!(LyricsMode::Full.next(true), LyricsMode::Off);
+        assert_eq!(LyricsMode::Off.next(false), LyricsMode::Full);
+        assert_eq!(LyricsMode::Split.next(false), LyricsMode::Full);
+        assert_eq!(LyricsMode::Full.next(false), LyricsMode::Off);
+        assert!(!LyricsMode::Off.is_on());
+        assert!(LyricsMode::Split.is_on() && LyricsMode::Full.is_on());
+    }
+
+    #[test]
+    fn cover_cycle_is_static_spin_off() {
+        assert_eq!(CoverView::Static.next(), CoverView::Spin);
+        assert_eq!(CoverView::Spin.next(), CoverView::Off);
+        assert_eq!(CoverView::Off.next(), CoverView::Static);
+        assert!(CoverView::Static.is_on() && CoverView::Spin.is_on());
+        assert!(!CoverView::Off.is_on());
     }
 
     #[test]
@@ -576,8 +810,10 @@ mod tests {
         assert!(src.contains("# t\n"));
         assert!(src.contains("# s\n"));
         assert!(src.contains("# r: off | track | disc\n"));
-        assert!(src.contains("lyrics = false "));
-        assert!(src.contains("cover = true "));
+        assert!(src.contains("lyrics = \"off\" "));
+        assert!(src.contains("cover = \"static\" "));
+        assert!(src.contains("visualizer = \"spectrum\" "));
+        assert!(src.contains("| coverdisc | off\n"));
         assert!(src.contains("cover_renderer = \"auto\" "));
         assert!(src.contains("lyrics_offset_ms = 0 "));
     }
@@ -592,29 +828,29 @@ mod tests {
         fs::write(&path, original).unwrap();
         let prev = Settings::default();
         let now = Settings {
-            lyrics: true,
-            cover: false,
+            lyrics: LyricsMode::Full,
+            cover: CoverView::Off,
             cover_renderer: CoverRenderer::Kitty,
             ..prev.clone()
         };
         assert!(Config::save_changes(&path, &prev, &now).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!("{original}lyrics = true\ncover = false\ncover_renderer = \"kitty\"\n")
+            format!("{original}lyrics = \"full\"\ncover = \"off\"\ncover_renderer = \"kitty\"\n")
         );
         let c = Config::load_from(&path);
-        assert!(c.lyrics);
-        assert!(!c.cover);
+        assert_eq!(c.lyrics, LyricsMode::Full);
+        assert_eq!(c.cover, CoverView::Off);
         assert_eq!(c.cover_renderer, CoverRenderer::Kitty);
         // Changing one key later updates it in place and touches no other.
         let later = Settings {
-            lyrics: false,
+            lyrics: LyricsMode::Split,
             ..now.clone()
         };
         assert!(Config::save_changes(&path, &now, &later).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!("{original}lyrics = false\ncover = false\ncover_renderer = \"kitty\"\n")
+            format!("{original}lyrics = \"split\"\ncover = \"off\"\ncover_renderer = \"kitty\"\n")
         );
     }
 
@@ -626,12 +862,15 @@ mod tests {
         let before = fs::read_to_string(&path).unwrap();
         let prev = Settings::default();
         let now = Settings {
-            lyrics: true,
+            lyrics: LyricsMode::Full,
             ..prev.clone()
         };
         Config::save_changes(&path, &prev, &now).unwrap();
         let after = fs::read_to_string(&path).unwrap();
-        assert_eq!(after, before.replace("lyrics = false ", "lyrics = true "));
+        assert_eq!(
+            after,
+            before.replace("lyrics = \"off\" ", "lyrics = \"full\" ")
+        );
         assert!(after.contains("lyrics_offset_ms = 0 "));
     }
 

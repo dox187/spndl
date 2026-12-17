@@ -45,10 +45,11 @@ you need read access to the drive (usually the
 - **Transport**: play/pause, stop, next/prev, seek ±5 s / ±30 s, direct track
   jump (type the number, press enter), shuffle, repeat off/track/disc,
   volume 0–100 %.
-- **Visualizers** (cycle with `v`): spectrum analyzer with peak-hold, stereo
-  VU meters, oscilloscope, an ASCII Discman with a spinning CD, and the
-  **cover disc**: the album cover cut into a CD (centre hole, hub ring, a
-  highlight that stays put) spinning in the lower-left pane. See below.
+- **Visualizers** (cycle with `v`): spectrum analyzer with peak-hold, compact
+  stereo VU meters, oscilloscope, an ASCII Discman with a spinning CD, the
+  **cover disc** (the album cover cut into a CD, with a centre hole, a hub
+  ring and a highlight that stays put, spinning in the lower-left pane), and
+  **off**. See "Layout" and "Cover disc visualizer" below.
 - **Themes** (cycle with `t`): Hi-Fi Phosphor, Amber CRT, Vaporwave, Nord,
   Dracula — plus your own (see below).
 - **Metadata**: MusicBrainz lookup by disc ID (computed from the TOC per the
@@ -58,18 +59,20 @@ you need read access to the drive (usually the
   are retried after 3 s, 10 s, 30 s, then every 60 s while the disc stays in,
   and `m` looks the disc up again by hand, skipping the cache. Unknown discs
   show "Audio CD" / "Track N". The UI never blocks on the network.
-- **Lyrics** (`l`): time-synced lyrics from [LRCLIB](https://lrclib.net)
-  replace the track list, scrolling with the song; plain lyrics scroll by
-  hand. Off by default. See "Lyrics" below.
+- **Lyrics** (`l`): time-synced lyrics from [LRCLIB](https://lrclib.net),
+  first under the track list, then over the whole right column, scrolling
+  with the song; plain lyrics scroll by hand. Off by default. See "Lyrics"
+  below.
 - **Cover**: the album cover in the lower-left pane, from the Cover Art
   Archive (or your own picture), drawn with kitty graphics where the terminal
   supports them and with braille or ASCII cells elsewhere; also the
-  `mpris:artUrl` for desktop widgets. `a` toggles it, `A` switches renderer.
+  `mpris:artUrl` for desktop widgets. `c` steps it static picture → spinning
+  disc → off, `A` switches renderer.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
 - **MPRIS**: media keys, `playerctl`, desktop widgets and anything else on
   the D-Bus session bus can control spndl (disable with `mpris = false`).
-- **Resume**: position is remembered per disc; re-insert one and press `c`
+- **Resume**: position is remembered per disc; re-insert one and press `u`
   to pick up where you stopped.
 - **Ripping** (`R`): spndl recognizes what's in the drive and offers the
   right formats, with a live progress panel (speed / ETA / gradient gauge):
@@ -100,16 +103,21 @@ you need read access to the drive (usually the
 | `space` | play / pause | `s` | shuffle on/off |
 | `enter` | play selected track | `r` | repeat off/track/disc |
 | `x` | stop | `t` | next theme |
-| `n` / `p` | next / previous track | `v` | next visualizer (incl. cover disc) |
-| `↑` / `↓` (or `k` / `j`) | select track (scroll lyrics) | `e` | eject / close tray |
+| `n` / `p` | next / previous track | `v` | next visualizer: spectrum / vu / scope / discman / cover disc / off |
+| `↑` / `↓` (or `k` / `j`) | select track, or scroll the focused lyrics | `e` | eject / close tray |
 | `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` (or `=` / `_`) | volume | `q` | quit |
-| `c` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `a` | cover on / off | `A` | next cover / cover disc renderer (kitty / braille / ascii) |
+| `u` | resume saved position | `R` | rip disc (audio / game / movie) |
+| `c` | cover: static / spin / off | `A` | next cover / cover disc renderer (kitty / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
-| `l` | track list ⇄ lyrics | `[` / `]` | lyrics earlier / later by 0.25 s |
-| `PgUp` / `PgDn` | scroll lyrics | `Home` / `End` | lyrics to top / bottom |
+| `l` | lyrics: off / split (under the tracks) / full | `[` / `]` | lyrics earlier / later by 0.25 s |
+| `Tab` | focus tracks ⇄ lyrics (both shown) | `PgUp` / `PgDn` | page the focused pane |
+| `Home` / `End` | top / bottom of the focused pane | | |
+
+`↑` `↓` `PgUp` `PgDn` `Home` `End` act on the focused pane (its border is in
+the accent colour); with full-height lyrics they scroll the lyrics. `enter`
+plays only while the track list has the focus.
 
 ## Requirements
 
@@ -134,7 +142,7 @@ cargo test                # TOC math, MusicBrainz disc-ID spec vector, etc.
 creates it at first start with every key at its default and a comment per
 key, and never replaces an existing file. From then on it follows the
 interface: theme (`t`), volume (`+` / `-`, also via MPRIS), visualizer (`v`),
-shuffle (`s`), repeat (`r`), lyrics (`l`), cover (`a`) and cover_renderer (`A`)
+shuffle (`s`), repeat (`r`), lyrics (`l`), cover (`c`) and cover_renderer (`A`)
 are written back once a second when they change, and on quit. Only the
 changed keys are touched; your comments, key order and any keys spndl does not
 know are kept, and the file is read again before each write, so edits made
@@ -146,17 +154,24 @@ a one-off and is never saved. Every field is optional:
 device = "/dev/sr0"
 theme = "hifi"          # loose match: "amber", "vaporwave", "nord", ...
 volume = 80             # 0-100
-visualizer = "spectrum" # spectrum | vu | scope | discman | coverdisc
+visualizer = "spectrum" # v: spectrum | vu | scope | discman | coverdisc | off
 mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
 rip_dir = "~/Discs"     # where rips land
 paranoia = "off"        # playback read checking: off | overlap | full
 shuffle = false         # s
 repeat = "off"          # r: off | track | disc
-lyrics = false          # l: lyrics pane shown; lookups only while it is shown
-cover = true            # a: cover shown; false also means nothing is downloaded
+lyrics = "off"          # l: off | split | full; lookups only while shown
+cover = "static"        # c: static | spin | off; off also means nothing is downloaded
 cover_renderer = "auto" # A: auto | kitty | braille | ascii
 lyrics_offset_ms = 0    # global lyrics sync offset; positive = lyrics earlier
 ```
+
+Older files with `lyrics = true` / `false` and `cover = true` / `false`
+still load: `lyrics = true` means `"full"`, `cover = true` means `"static"`,
+and `false` means `"off"` for both. spndl writes the string form back the
+next time you change the setting. An unknown value falls back to the default
+(`"off"` for lyrics, `"static"` for the cover; `visualizer` also accepts
+`"none"` for `"off"`).
 
 `lyrics_offset_ms` is set by hand only and never written back; the per-track
 offset you set with `[` / `]` lives in the lyrics cache.
@@ -168,10 +183,33 @@ which verifies what it reads but only writes in ~16 s bursts (it buffers
 ~2.7 MB internally), so the drive goes quiet for seconds at a time and
 track starts and seeks take several seconds.
 
+## Layout
+
+The left column holds the now-playing box and, below it, the lower-left pane;
+the right column holds the track list and the lyrics.
+
+- **Cover and visualizer:** side by side when the pane is wide enough (the
+  visualizer needs 20 columns next to the square cover); otherwise the
+  visualizer goes below the cover (it needs 8 rows).
+- **Cover and VU:** the VU is always a compact strip (L, R and the dB scale on
+  adjacent rows) directly under the cover, as wide as the cover.
+- **Only the cover** (`v` off): the cover takes the whole pane, as a centred
+  square. **Only the visualizer** (`c` off): the visualizer takes the pane.
+- **Neither:** the lyrics move to the lower-left pane if they are on (the
+  right column then shows the full track list), otherwise the pane is empty.
+- In spin mode (`c` → spin) the cover box shows the album cover spinning as a
+  CD; the Discman and cover disc visualizers are skipped by `v` then.
+
 ## Lyrics
 
-`l` swaps the track list for the lyrics of the playing track (`lyrics = true`
-in the config starts with the pane shown). Lyrics come from
+`l` steps the lyrics of the playing track: **split** shows them under the
+track list (the list keeps the rows its tracks need; split is skipped when
+fewer than 7 rows would be left for the lyrics), **full** gives them the whole
+right column, and the next press turns them **off**. While the track list and
+the lyrics are both shown, `Tab` switches the focus between them. When the
+lyrics sit in the lower-left pane (cover and visualizer both off), `l` simply
+toggles them on and off. `lyrics = "split"` or `"full"` in the config starts
+with them shown. Lyrics come from
 [LRCLIB](https://lrclib.net), a free community database, looked up by artist,
 title, album and length once the disc's metadata is known, and cached under
 `~/.cache/spndl/lyrics/`. Lookups happen only while the pane is shown.
@@ -197,10 +235,10 @@ carries the User-Agent `spndl/<version> (<repository URL>)`. It talks to:
 |---------|----------|------|------------|
 | `musicbrainz.org` | disc lookup by the disc ID derived from the TOC; release search for a cover | whenever a real disc is read | no switch |
 | `gnudb.gnudb.org` (plain http) | CDDB fallback by CDDB disc ID | when MusicBrainz has no match | no switch |
-| `lrclib.net` | lyrics: artist, title, album, length | only while the lyrics pane is shown | `lyrics = false` |
-| `coverartarchive.org` | the cover picture | when `cover = true` | `cover = false` |
+| `lrclib.net` | lyrics: artist, title, album, length | only while the lyrics are shown | `lyrics = "off"` |
+| `coverartarchive.org` | the cover picture | while the cover is on (`cover = "static"` or `"spin"`) | `cover = "off"` |
 
-`lyrics = false` (the default) stops all LRCLIB requests; `cover = false`
+`lyrics = "off"` (the default) stops all LRCLIB requests; `cover = "off"`
 stops Cover Art Archive requests and the cover-related MusicBrainz search.
 The disc metadata lookups (MusicBrainz, gnudb) have no switch: they are how
 spndl learns what is in the drive, and they happen whenever a disc is read.
@@ -218,9 +256,10 @@ The last entry of the `v` cycle (`visualizer = "coverdisc"`) shows the album
 cover as a spinning CD: the cover's centre square, cut to a circle with a
 centre hole in a real CD's proportion and a plain hub ring around it. While it
 is active the separate cover box is hidden and the disc takes the whole
-lower-left pane. It turns half a revolution per second while the track plays,
+lower-left pane. With the cover in spin mode (`c`) the cover box itself spins
+and this visualizer is skipped. It turns half a revolution per second while the track plays,
 eases to a stop on pause or stop, and eases back up when playback resumes.
-Without a cover (none found, still loading, or `a` turned the cover off) the
+Without a cover (none found, still loading, or `c` turned the cover off) the
 drawn Discman-style disc spins in its place.
 
 `A` switches the renderer for the cover and the cover disc alike. Braille and

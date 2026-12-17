@@ -31,16 +31,48 @@ pub enum VizKind {
     /// case is drawn by `ui::draw_cover_disc`; [`VizState::render`] only
     /// draws the fallback disc (no cover, still loading, `cover = false`).
     CoverDisc,
+    /// No visualizer: the lower-left pane goes to the cover box, the lyrics
+    /// or an empty pane (see `ui::layout`). Draws nothing.
+    Off,
 }
 
 impl VizKind {
+    /// The plain `v` cycle: spectrum → vu → scope → discman → coverdisc →
+    /// off → spectrum.
     pub fn next(self) -> Self {
         match self {
             VizKind::Spectrum => VizKind::Vu,
             VizKind::Vu => VizKind::Scope,
             VizKind::Scope => VizKind::Discman,
             VizKind::Discman => VizKind::CoverDisc,
-            VizKind::CoverDisc => VizKind::Spectrum,
+            VizKind::CoverDisc => VizKind::Off,
+            VizKind::Off => VizKind::Spectrum,
+        }
+    }
+
+    /// A disc drawing that `cover = spin` makes redundant (discman,
+    /// coverdisc).
+    pub fn is_disc(self) -> bool {
+        matches!(self, VizKind::Discman | VizKind::CoverDisc)
+    }
+
+    /// The `v` cycle, skipping discman and coverdisc when `skip_discs`
+    /// (cover = spin).
+    pub fn next_allowed(self, skip_discs: bool) -> Self {
+        let mut k = self.next();
+        while skip_discs && k.is_disc() {
+            k = k.next();
+        }
+        k
+    }
+
+    /// `self` if allowed, otherwise the next allowed kind in the cycle
+    /// (used when the cover switches to spin while a disc kind is active).
+    pub fn allowed(self, skip_discs: bool) -> Self {
+        if skip_discs && self.is_disc() {
+            self.next_allowed(true)
+        } else {
+            self
         }
     }
 
@@ -51,6 +83,7 @@ impl VizKind {
             VizKind::Scope => "scope",
             VizKind::Discman => "discman",
             VizKind::CoverDisc => "coverdisc",
+            VizKind::Off => "off",
         }
     }
 
@@ -61,9 +94,58 @@ impl VizKind {
             "scope" => Some(VizKind::Scope),
             "disc" | "discman" | "cd" => Some(VizKind::Discman),
             "coverdisc" | "cover-disc" | "cover_disc" => Some(VizKind::CoverDisc),
+            "off" | "none" => Some(VizKind::Off),
             _ => None,
         }
     }
+}
+
+/// Outer height (borders included) of the compact VU strip: the L and R
+/// bars on adjacent rows plus the scale row. `ui::layout` sizes the strip
+/// under the cover box with it.
+pub const VU_HEIGHT: u16 = 5;
+
+/// Inner rows of the compact VU: L, R and the scale.
+const VU_INNER_ROWS: u16 = VU_HEIGHT - 2;
+
+/// Rows of the compact VU block inside `area` as `(l, r, scale)`: three
+/// adjacent rows, vertically centred. `None` when `area` is too short.
+fn vu_rows(area: Rect) -> Option<(u16, u16, u16)> {
+    if area.height < VU_INNER_ROWS {
+        return None;
+    }
+    let y0 = area.y + (area.height - VU_INNER_ROWS) / 2;
+    Some((y0, y0 + 1, y0 + 2))
+}
+
+/// dB marks of the VU scale (the bar spans -48..0 dB).
+const VU_SCALE_DB: [i32; 5] = [-48, -36, -24, -12, 0];
+
+/// Scale labels for a bar `bar_w` cells wide: `(x offset, text)`, centred
+/// on the mark and kept inside the bar; marks that would touch the previous
+/// label are dropped.
+fn vu_scale_labels(bar_w: u16) -> Vec<(u16, String)> {
+    let mut out: Vec<(u16, String)> = Vec::new();
+    if bar_w < 4 {
+        return out;
+    }
+    let mut next_free = 0u16;
+    for db in VU_SCALE_DB {
+        let text = db.to_string();
+        let len = text.len() as u16;
+        if len > bar_w {
+            continue;
+        }
+        let frac = (db + 48) as f32 / 48.0;
+        let at = (frac * (bar_w - 1) as f32).round() as u16;
+        let x = at.saturating_sub(len / 2).min(bar_w - len);
+        if x < next_free {
+            continue;
+        }
+        next_free = x + len + 1;
+        out.push((x, text));
+    }
+    out
 }
 
 /// Spin speed of every disc drawing at full speed, in turns per second
@@ -189,6 +271,7 @@ impl VizState {
                 self.is_spinning(),
                 info.cell_ratio,
             ),
+            VizKind::Off => {}
         }
     }
 
@@ -302,7 +385,10 @@ impl VizState {
         if bar_w < 4 {
             return;
         }
-        let rows = [area.y + area.height / 3, area.y + 2 * area.height / 3];
+        let Some((row_l, row_r, row_scale)) = vu_rows(area) else {
+            return;
+        };
+        let rows = [row_l, row_r];
         for (ch, label) in ["L", "R"].iter().enumerate() {
             let y = rows[ch];
             buf.set_string(
@@ -336,6 +422,9 @@ impl VizState {
                 "  -∞ ".into()
             };
             buf.set_string(bar_x + bar_w + 1, y, db, Style::new().fg(theme.dim));
+        }
+        for (x, text) in vu_scale_labels(bar_w) {
+            buf.set_string(bar_x + x, row_scale, text, Style::new().fg(theme.dim));
         }
     }
 
@@ -634,7 +723,13 @@ mod tests {
     #[test]
     fn cycle_and_names_include_the_cover_disc() {
         assert_eq!(VizKind::Discman.next(), VizKind::CoverDisc);
-        assert_eq!(VizKind::CoverDisc.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::CoverDisc.next(), VizKind::Off);
+        assert_eq!(VizKind::Off.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::from_name("off"), Some(VizKind::Off));
+        assert_eq!(VizKind::Scope.next_allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
         assert_eq!(VizKind::CoverDisc.name(), "coverdisc");
         assert_eq!(VizKind::from_name("coverdisc"), Some(VizKind::CoverDisc));
         assert_eq!(VizKind::from_name("CoverDisc"), Some(VizKind::CoverDisc));
@@ -649,7 +744,156 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
+    fn v_cycle_order_and_skip() {
+        use VizKind::*;
+        let order = [Spectrum, Vu, Scope, Discman, CoverDisc, Off];
+        for (i, k) in order.iter().enumerate() {
+            assert_eq!(k.next(), order[(i + 1) % order.len()]);
+        }
+        // Skipping the discs jumps over both of them, never lands on one.
+        let skipped: Vec<VizKind> = {
+            let mut k = Spectrum;
+            let mut v = Vec::new();
+            for _ in 0..4 {
+                k = k.next_allowed(true);
+                v.push(k);
+            }
+            v
+        };
+        assert_eq!(skipped, vec![Vu, Scope, Off, Spectrum]);
+        for k in order {
+            assert!(!k.next_allowed(true).is_disc());
+            assert_eq!(k.next_allowed(false), k.next());
+        }
+        assert!(Discman.is_disc() && CoverDisc.is_disc());
+        assert!(!Off.is_disc() && !Vu.is_disc());
+        // allowed(): untouched unless a disc kind is skipped.
+        for k in order {
+            assert_eq!(k.allowed(false), k);
+            if !k.is_disc() {
+                assert_eq!(k.allowed(true), k);
+            }
+        }
+        assert_eq!(Discman.allowed(true), Off);
+        assert_eq!(CoverDisc.allowed(true), Off);
+        assert_eq!(Discman.allowed(false), Discman);
+        assert_eq!(VizKind::from_name("none"), Some(Off));
+        assert_eq!(VizKind::from_name("OFF"), Some(Off));
+    }
+
+    fn test_theme() -> Theme {
+        crate::theme::builtins().remove(0)
+    }
+
+    fn buf_text(buf: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn info() -> NowInfo {
+        NowInfo {
+            playing: true,
+            paused: false,
+            track_no: Some(1),
+            elapsed_secs: 0,
+            volume: 100,
+            cell_ratio: 2.0,
+        }
+    }
+
+    #[test]
+    fn off_draws_nothing() {
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Off);
+        v.samples = vec![(0.5, 0.5); 4096];
+        v.render(area, &mut buf, &test_theme(), info());
+        assert_eq!(buf, Buffer::empty(area));
+    }
+
+    #[test]
+    fn vu_height_is_borders_plus_three_rows() {
+        assert_eq!(VU_HEIGHT, 5);
+        assert_eq!(VU_INNER_ROWS, 3);
+        assert_eq!(vu_rows(Rect::new(2, 7, 30, 3)), Some((7, 8, 9)));
+        assert_eq!(vu_rows(Rect::new(2, 7, 30, 2)), None);
+    }
+
+    #[test]
+    fn vu_rows_are_adjacent_and_centred() {
+        for h in 3..=30u16 {
+            let area = Rect::new(0, 4, 30, h);
+            let (l, r, sc) = vu_rows(area).unwrap();
+            assert_eq!((r, sc), (l + 1, l + 2));
+            assert!(l >= area.y && sc < area.y + area.height);
+            // Equal margins, the odd row going below.
+            let top = l - area.y;
+            let bottom = area.y + area.height - 1 - sc;
+            assert!(bottom == top || bottom == top + 1, "h={h}");
+        }
+    }
+
+    #[test]
+    fn vu_scale_labels_fit_the_bar() {
+        assert!(vu_scale_labels(3).is_empty());
+        for w in 4..=80u16 {
+            let labels = vu_scale_labels(w);
+            assert!(!labels.is_empty(), "w={w}");
+            let mut end = 0;
+            for (x, t) in &labels {
+                assert!(*x >= end, "overlap at w={w}");
+                assert!(x + t.len() as u16 <= w, "outside the bar at w={w}");
+                end = x + t.len() as u16;
+            }
+        }
+        // Wide: every mark is there, 0 dB at the right edge.
+        let wide = vu_scale_labels(60);
+        assert_eq!(wide.len(), VU_SCALE_DB.len());
+        assert_eq!(wide.last().map(|(x, t)| x + t.len() as u16), Some(60));
+    }
+
+    #[test]
+    fn compact_vu_draws_three_rows_centred_in_a_tall_area() {
+        let area = Rect::new(3, 2, 40, 13);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Vu);
+        v.samples = vec![(0.5, 0.25); 4096];
+        v.render(area, &mut buf, &test_theme(), info());
+        let rows = buf_text(&buf, area);
+        let (l, r, sc) = vu_rows(area).unwrap();
+        let idx = |y: u16| (y - area.y) as usize;
+        assert!(rows[idx(l)].contains('L') && rows[idx(l)].contains('█'));
+        assert!(rows[idx(r)].contains('R') && rows[idx(r)].contains('█'));
+        assert!(rows[idx(sc)].contains("-48") && rows[idx(sc)].contains('0'));
+        // Nothing outside those three rows.
+        for (i, line) in rows.iter().enumerate() {
+            let y = area.y + i as u16;
+            if y != l && y != r && y != sc {
+                assert!(line.trim().is_empty(), "row {i}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_vu_fits_the_minimum_strip() {
+        // The inner area under a cover box: VU_HEIGHT minus the borders.
+        let area = Rect::new(0, 0, 30, VU_HEIGHT - 2);
+        let mut buf = Buffer::empty(area);
+        let mut v = VizState::new(VizKind::Vu);
+        v.render(area, &mut buf, &test_theme(), info());
+        let rows = buf_text(&buf, area);
+        assert!(rows[0].contains('L'));
+        assert!(rows[1].contains('R'));
+        assert!(rows[2].contains("-48"));
     }
 
     #[test]

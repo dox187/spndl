@@ -14,7 +14,7 @@ use ratatui::DefaultTerminal;
 
 use crate::cd::drive::CdDrive;
 use crate::cd::{DiscBackend, DiscInfo, DriveState, FRAMES_PER_SECTOR};
-use crate::config::{Config, CoverRenderer, Settings};
+use crate::config::{Config, CoverRenderer, CoverView, LyricsMode, Settings};
 use crate::cover::{self, CoverEvent, CoverRequest, Picture};
 use crate::demo::{self, DemoBackend};
 use crate::lyrics::worker::{self as lyrics_worker, LyricsWorker};
@@ -32,10 +32,22 @@ use crate::ui::cover::spin::SpinCache;
 use crate::ui::cover::{CoverMode, CoverState, RenderCache};
 use crate::ui::kitty::{Detection, Kitty};
 use crate::ui::kitty_disc::KittyDisc;
+use crate::ui::layout::{self, LayoutInput, LayoutPlan, LyricsPlacement};
 use crate::ui::lyrics::LyricsView;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
 pub use crate::config::Repeat;
+
+/// Which list pane the scroll keys (↑ ↓ PgUp PgDn Home End) and Enter go
+/// to. Tab toggles it only while the track list and the lyrics are both
+/// visible (`LayoutPlan::tracks_and_lyrics`); entering split starts with
+/// `Tracks`. Enter plays only with `Tracks`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Focus {
+    #[default]
+    Tracks,
+    Lyrics,
+}
 
 /// The rip overlay: choosing a method, or watching a running job.
 pub struct RipPanel {
@@ -95,9 +107,11 @@ pub struct App {
     rip_dir: std::path::PathBuf,
     paranoia: Paranoia,
     pub show_help: bool,
-    /// The lyrics pane is shown in the right column (`l`; config `lyrics`).
-    /// Lookups happen only while it is on.
-    pub lyrics_on: bool,
+    /// Lyrics step (`l`; config `lyrics`). Lookups happen only while it is
+    /// not `Off`, whatever the placement.
+    pub lyrics_mode: LyricsMode,
+    /// The pane the scroll keys and Enter go to.
+    pub focus: Focus,
     /// Lyrics come from `demo::lyrics` (offline): the plain demo disc. With
     /// `--disc-id` the metadata is real, so lyrics are looked up for real.
     lyrics_demo: bool,
@@ -110,8 +124,13 @@ pub struct App {
     lyrics_sent: Option<LyricsAsk>,
     /// Time of the previous lyrics draw, for the smooth scroll.
     pub lyrics_last_draw: Option<Instant>,
-    /// `cover`: the cover box is shown (and covers are looked up).
-    pub cover_on: bool,
+    /// `cover`: what the cover box shows (`c`); covers are looked up while
+    /// it is not `Off`.
+    pub cover_view: CoverView,
+    /// The main area (terminal minus status line) of the last draw; set by
+    /// `ui::draw_main`, read by [`App::layout_input`] for key handling
+    /// (split availability, Tab).
+    pub main_area: ratatui::layout::Rect,
     /// `cover_renderer` as configured; `auto` until `A` picks one.
     pub cover_renderer: CoverRenderer,
     /// Kitty graphics with Unicode placeholders detected (feeds `auto`).
@@ -151,7 +170,10 @@ impl App {
         };
         let themes = theme::all_themes();
         let theme_idx = theme::find_theme(&themes, &cfg.theme).unwrap_or(0);
-        let viz_kind = VizKind::from_name(&cfg.visualizer).unwrap_or(VizKind::Spectrum);
+        // A disc visualizer is not allowed while the cover spins.
+        let viz_kind = VizKind::from_name(&cfg.visualizer)
+            .unwrap_or(VizKind::Spectrum)
+            .allowed(cfg.cover == CoverView::Spin);
         let player = Player::spawn(cfg.volume.min(100));
         let (meta_tx, meta_rx) = channel();
         let (lyrics_tx, lyrics_rx) = channel();
@@ -204,14 +226,16 @@ impl App {
             rip_dir: cfg.rip_dir_path(),
             paranoia: Paranoia::from_name(&cfg.paranoia).unwrap_or(Paranoia::Off),
             show_help: false,
-            lyrics_on: cfg.lyrics,
+            lyrics_mode: cfg.lyrics,
+            focus: Focus::Tracks,
             lyrics_demo: demo && !demo::has_real_disc(),
             lyrics_view,
             lyrics_worker,
             lyrics_rx,
             lyrics_sent: None,
             lyrics_last_draw: None,
-            cover_on: cfg.cover,
+            cover_view: cfg.cover,
+            main_area: ratatui::layout::Rect::default(),
             cover_renderer: cfg.cover_renderer,
             kitty_auto: false,
             cover: CoverState::Idle,
@@ -282,6 +306,8 @@ impl App {
             terminal.draw(|f| ui::draw(f, &mut self))?;
             // Kitty bytes go out between two draws, never during one.
             self.sync_kitty();
+            // The draw set `main_area`; the panes may have changed.
+            self.sync_focus();
             if event::poll(Duration::from_millis(33))? {
                 loop {
                     match event::read()? {
@@ -325,8 +351,8 @@ impl App {
             visualizer: self.viz.kind.name().to_string(),
             shuffle: self.shuffle,
             repeat: self.repeat,
-            lyrics: self.lyrics_on,
-            cover: self.cover_on,
+            lyrics: self.lyrics_mode,
+            cover: self.cover_view,
             cover_renderer: self.cover_renderer,
         }
     }
@@ -447,6 +473,20 @@ impl App {
         (before + elapsed, d.total_secs())
     }
 
+    /// The layout input for the current state and the main area of the
+    /// last draw. Drawing and key handling both plan from this, so they
+    /// agree on which panes are visible.
+    pub fn layout_input(&self) -> LayoutInput {
+        LayoutInput {
+            area: self.main_area,
+            lyrics: self.lyrics_mode,
+            cover: self.cover_view,
+            viz: self.viz.kind,
+            tracks: self.disc.as_ref().map_or(0, |d| d.tracks.len()),
+            cell_ratio: self.cell_ratio,
+        }
+    }
+
     pub fn now_info(&self) -> NowInfo {
         let state = self.player.shared.state();
         NowInfo {
@@ -505,7 +545,7 @@ impl App {
         if let Some((i, frames)) = self.pending_resume {
             self.selected = i;
             self.set_status(format!(
-                "c: resume track {} @ {}",
+                "u: resume track {} @ {}",
                 disc.tracks[i].number,
                 ui::fmt_time(frames / SRC_RATE as u64)
             ));
@@ -558,7 +598,7 @@ impl App {
     /// pane is shown and only when the track, its query or the metadata state
     /// changed, so seeks and a pane that stays open cost nothing.
     fn sync_lyrics(&mut self) {
-        if !self.lyrics_on {
+        if !self.lyrics_mode.is_on() {
             return;
         }
         let ask = self.lyrics_ask();
@@ -589,20 +629,90 @@ impl App {
         }
     }
 
-    /// The `l` key: track list <-> lyrics in the right column.
+    /// The `l` key: off → split → full → off (split is skipped when the
+    /// room under the track list is too small). Where the lyrics sit in the
+    /// lower-left pane (no cover box, no visualizer) there is no split or
+    /// full: the key toggles off ↔ on.
     fn toggle_lyrics(&mut self) {
-        self.lyrics_on = !self.lyrics_on;
-        if self.lyrics_on {
+        let tracks = self.disc.as_ref().map_or(0, |d| d.tracks.len());
+        let next = next_lyrics_mode(
+            self.lyrics_mode,
+            layout::lyrics_in_lower(self.cover_view, self.viz.kind),
+            layout::split_available(self.main_area, tracks),
+        );
+        self.lyrics_mode = next;
+        if next == LyricsMode::Split {
+            self.focus = Focus::Tracks;
+        }
+        if next.is_on() {
             // Showing the pane again retries a failed lookup.
             if matches!(self.lyrics_view.state, LyricsState::Error(_)) {
                 self.lyrics_sent = None;
             }
             self.lyrics_last_draw = None;
             self.sync_lyrics();
-            self.set_status("lyrics on");
-        } else {
-            self.set_status("lyrics off");
         }
+        self.sync_focus();
+        self.set_status(format!("lyrics: {}", next.label()));
+    }
+
+    /// The layout plan for the current state and the last drawn main area.
+    fn layout_plan(&self) -> LayoutPlan {
+        layout::plan(&self.layout_input())
+    }
+
+    /// Focus is `Tracks` whenever the track list and the lyrics are not
+    /// both visible.
+    fn sync_focus(&mut self) {
+        let both = self.layout_plan().tracks_and_lyrics();
+        self.focus = effective_focus(self.focus, both);
+    }
+
+    /// The Tab key: switch the focused pane while both are visible.
+    fn toggle_focus(&mut self) {
+        if !self.layout_plan().tracks_and_lyrics() {
+            return;
+        }
+        self.focus = match self.focus {
+            Focus::Tracks => Focus::Lyrics,
+            Focus::Lyrics => Focus::Tracks,
+        };
+        self.set_status(match self.focus {
+            Focus::Tracks => "focus: tracks",
+            Focus::Lyrics => "focus: lyrics",
+        });
+    }
+
+    /// The pane the scroll keys act on right now.
+    fn scroll_target(&self) -> Focus {
+        scroll_target_for(&self.layout_plan(), self.focus)
+    }
+
+    /// ↑ ↓ PgUp PgDn Home End (and k / j) for the track list.
+    fn on_track_scroll_key(&mut self, code: KeyCode) -> bool {
+        let Some(d) = self.disc.as_ref() else {
+            return false;
+        };
+        let n = d.tracks.len();
+        let page = self
+            .layout_plan()
+            .tracks
+            .map_or(1, |r| usize::from(r.height.saturating_sub(2)).max(1));
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.select_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.select_move(1),
+            KeyCode::PageUp => {
+                self.selected = self.selected.saturating_sub(page.saturating_sub(1).max(1))
+            }
+            KeyCode::PageDown => {
+                self.selected =
+                    (self.selected + page.saturating_sub(1).max(1)).min(n.saturating_sub(1))
+            }
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = n.saturating_sub(1),
+            _ => return false,
+        }
+        true
     }
 
     /// The `[` / `]` keys: shift the shown track's sync by `delta_ms` and save
@@ -758,7 +868,12 @@ impl App {
             if self.disc.as_ref().map(|d| d.disc_id.as_str()) != Some(ev.disc_id()) {
                 continue;
             }
-            let msg = cover_transition(&mut self.cover, &mut self.cover_pending, self.cover_on, ev);
+            let msg = cover_transition(
+                &mut self.cover,
+                &mut self.cover_pending,
+                self.cover_view.is_on(),
+                ev,
+            );
             if let Some(msg) = msg {
                 self.set_status(msg);
             }
@@ -1150,9 +1265,25 @@ impl App {
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('m') => self.manual_lookup(),
             KeyCode::Char('l') => self.toggle_lyrics(),
+            KeyCode::Tab => self.toggle_focus(),
             KeyCode::Char('[') => self.shift_lyrics_offset(-LYRICS_OFFSET_STEP_MS),
             KeyCode::Char(']') => self.shift_lyrics_offset(LYRICS_OFFSET_STEP_MS),
-            code if self.lyrics_on && self.disc.is_some() && self.on_lyrics_scroll_key(code) => {}
+            code if self.disc.is_some()
+                && self.scroll_target() == Focus::Lyrics
+                && self.on_lyrics_scroll_key(code) => {}
+            code if self.disc.is_some()
+                && matches!(
+                    code,
+                    KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Char('k')
+                        | KeyCode::Char('j')
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Home
+                        | KeyCode::End
+                )
+                && self.on_track_scroll_key(code) => {}
             KeyCode::Esc => {
                 self.jump.clear();
                 self.status = None;
@@ -1164,6 +1295,11 @@ impl App {
                     self.jump = c.to_string();
                 }
             }
+            // Enter plays only with the track list focused (while both
+            // panes are visible; otherwise the focus is on the tracks).
+            KeyCode::Enter
+                if effective_focus(self.focus, self.layout_plan().tracks_and_lyrics())
+                    == Focus::Lyrics => {}
             KeyCode::Enter => {
                 if self.jump.is_empty() {
                     self.play_index(self.selected);
@@ -1172,7 +1308,7 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => self.toggle_play(),
-            KeyCode::Char('c') => {
+            KeyCode::Char('u') => {
                 if let Some((i, frames)) = self.pending_resume.take() {
                     let max = self
                         .disc
@@ -1187,8 +1323,6 @@ impl App {
                 self.save_resume(true);
                 self.stop();
             }
-            KeyCode::Up | KeyCode::Char('k') => self.select_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.select_move(1),
             KeyCode::Char('n') => self.next_track(),
             KeyCode::Char('p') => self.prev_track(),
             KeyCode::Left => self.seek(if shift { -30 } else { -5 }),
@@ -1218,19 +1352,14 @@ impl App {
                 self.set_status(format!("theme: {name}"));
             }
             KeyCode::Char('v') => {
-                let was_disc = self.viz.kind == VizKind::CoverDisc;
-                self.viz.kind = self.viz.kind.next();
-                if was_disc {
-                    // Leaving the cover disc frees its frames.
-                    self.spin_cache.clear();
-                    self.kitty_disc_clear();
-                } else if self.viz.kind == VizKind::CoverDisc {
-                    // The cover box is hidden while the disc shows the cover.
-                    self.kitty_clear();
-                }
+                let next = self
+                    .viz
+                    .kind
+                    .next_allowed(self.cover_view == CoverView::Spin);
+                self.set_viz_kind(next);
                 self.set_status(format!("visualizer: {}", self.viz.kind.name()));
             }
-            KeyCode::Char('a') => self.toggle_cover(),
+            KeyCode::Char('c') => self.cycle_cover(),
             KeyCode::Char('A') => self.next_cover_renderer(),
             KeyCode::Char('e') => self.eject(),
             KeyCode::Char('R') => self.open_rip(),
@@ -1243,6 +1372,22 @@ impl App {
     }
 
     // -- cover -------------------------------------------------------------
+
+    /// Switch the visualizer kind, cleaning up the cover disc's frames when
+    /// it is left and the static cover's kitty image when it is entered
+    /// (the cover box is hidden while the disc visualizer shows the cover).
+    fn set_viz_kind(&mut self, kind: VizKind) {
+        let was_disc = self.viz.kind == VizKind::CoverDisc;
+        self.viz.kind = kind;
+        if was_disc && kind != VizKind::CoverDisc {
+            // The spinning cover box (if any) re-uploads what it needs.
+            self.spin_cache.clear();
+            self.kitty_disc_clear();
+        } else if !was_disc && kind == VizKind::CoverDisc {
+            self.kitty_clear();
+        }
+        self.sync_focus();
+    }
 
     /// The renderer in use (`auto` resolved by the startup detection).
     pub fn cover_mode(&self) -> CoverMode {
@@ -1266,7 +1411,7 @@ impl App {
     /// and never touches the network; a `--disc-id` demo disc is real and is
     /// looked up like a real one.
     fn request_cover(&mut self) {
-        if !self.cover_on || matches!(self.cover, CoverState::Ready(_)) {
+        if !self.cover_view.is_on() || matches!(self.cover, CoverState::Ready(_)) {
             return;
         }
         let Some(disc) = self.disc.as_ref() else {
@@ -1318,18 +1463,39 @@ impl App {
         }
     }
 
-    /// The `a` key.
-    fn toggle_cover(&mut self) {
-        self.cover_on = !self.cover_on;
-        if self.cover_on {
-            self.request_cover();
-            self.set_status("cover on");
-        } else {
-            self.cover = CoverState::Idle;
-            self.kitty_clear();
-            self.kitty_disc_clear();
-            self.set_status("cover off");
+    /// The `c` key: static picture → spinning disc → off.
+    fn cycle_cover(&mut self) {
+        let next = self.cover_view.next();
+        let prev = self.cover_view;
+        self.cover_view = next;
+        match next {
+            CoverView::Static | CoverView::Spin => {
+                if !prev.is_on() {
+                    self.request_cover();
+                }
+                // The box changes between picture and disc: drop what was
+                // uploaded for the old one.
+                self.spin_cache.clear();
+                self.kitty_clear();
+                self.kitty_disc_clear();
+                if next == CoverView::Spin {
+                    // Discman and the cover disc are not offered while the
+                    // cover spins.
+                    let allowed = self.viz.kind.allowed(true);
+                    if allowed != self.viz.kind {
+                        self.set_viz_kind(allowed);
+                    }
+                }
+            }
+            CoverView::Off => {
+                self.cover = CoverState::Idle;
+                self.spin_cache.clear();
+                self.kitty_clear();
+                self.kitty_disc_clear();
+            }
         }
+        self.sync_focus();
+        self.set_status(format!("cover: {}", next.label()));
     }
 
     /// The `A` key: kitty → braille → ascii, saved as an explicit choice.
@@ -1352,7 +1518,7 @@ impl App {
     /// whatever is due. Runs right after `terminal.draw()`.
     fn sync_kitty(&mut self) {
         let now = Instant::now();
-        if self.cover_on && self.cover_mode() == CoverMode::Kitty {
+        if self.cover_view.is_on() && self.cover_mode() == CoverMode::Kitty {
             if let (Some(p), Some(sq)) = (self.cover.picture(), self.cover_square) {
                 self.kitty.want(p, sq.width, sq.height, now);
             }
@@ -1365,9 +1531,9 @@ impl App {
             }
         }
         // The cover disc's frames (V4), for the square drawn last frame.
-        if self.cover_on
+        if self.cover_view.is_on()
             && self.cover_mode() == CoverMode::Kitty
-            && self.viz.kind == VizKind::CoverDisc
+            && (self.cover_view == CoverView::Spin || self.viz.kind == VizKind::CoverDisc)
         {
             if let (Some(p), Some(sq)) = (self.cover.picture(), self.disc_square) {
                 let angle = self.viz.angle();
@@ -1510,6 +1676,46 @@ impl App {
     }
 }
 
+/// The next `l` state. In the lower-left placement (`lower`) split and full
+/// mean the same, so the key toggles off ↔ on; otherwise the cycle is off →
+/// split → full → off, with split skipped when `split_ok` is false. A split
+/// left over from a bigger window is drawn as full without room, so the key
+/// then goes on to off, as from full.
+fn next_lyrics_mode(cur: LyricsMode, lower: bool, split_ok: bool) -> LyricsMode {
+    if lower || (cur == LyricsMode::Split && !split_ok) {
+        if cur.is_on() {
+            LyricsMode::Off
+        } else {
+            LyricsMode::Full
+        }
+    } else {
+        cur.next(split_ok)
+    }
+}
+
+/// `focus` as it applies to the visible panes: only while the track list
+/// and the lyrics are both shown can the lyrics hold the focus.
+fn effective_focus(focus: Focus, tracks_and_lyrics: bool) -> Focus {
+    if tracks_and_lyrics {
+        focus
+    } else {
+        Focus::Tracks
+    }
+}
+
+/// Which pane ↑ ↓ PgUp PgDn Home End act on. With no lyrics pane the tracks
+/// get them; when the lyrics fill the right column they do; otherwise the
+/// focused pane.
+fn scroll_target_for(plan: &LayoutPlan, focus: Focus) -> Focus {
+    if plan.lyrics.is_none() {
+        Focus::Tracks
+    } else if plan.lyrics_placement == Some(LyricsPlacement::Right) && plan.tracks.is_none() {
+        Focus::Lyrics
+    } else {
+        effective_focus(focus, plan.tracks_and_lyrics())
+    }
+}
+
 /// The lookup query for track `i` of `disc`, from `meta`. `None` when there
 /// is no metadata or the track is not in it: we never search for "Track 03".
 /// The artist is the track artist, falling back to the album artist (this
@@ -1633,18 +1839,6 @@ fn shifted_offset(offset_ms: i32, delta_ms: i32) -> i32 {
     offset_ms
         .saturating_add(delta_ms)
         .clamp(-LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MAX_MS)
-}
-
-/// L6: width of the right column. The track list keeps its 34 columns (a
-/// third on narrow terminals); the lyrics get about 40 % of the width, 34 to
-/// 64 columns, always leaving the left column at least 20.
-pub fn right_column_width(total: u16, lyrics: bool) -> u16 {
-    let list = if total >= 72 { 34 } else { total / 3 };
-    if !lyrics {
-        return list;
-    }
-    let want = (u32::from(total) * 2 / 5).clamp(34, 64) as u16;
-    want.min(total.saturating_sub(20)).max(list)
 }
 
 /// F7: an answer is applied only while the disc it was asked for is still
@@ -1970,6 +2164,7 @@ mod tests {
             VizKind::Scope,
             VizKind::Discman,
             VizKind::CoverDisc,
+            VizKind::Off,
         ] {
             assert_eq!(VizKind::from_name(kind.name()), Some(kind));
         }
@@ -2695,21 +2890,184 @@ mod tests {
         assert_eq!(shifted_offset(i32::MAX, 250), LYRICS_OFFSET_MAX_MS);
     }
 
+    // -- layout round 2: cycles and key routing ------------------------------
+
+    fn plan_for(
+        w: u16,
+        h: u16,
+        lyrics: LyricsMode,
+        cover: CoverView,
+        viz: VizKind,
+        tracks: usize,
+    ) -> LayoutPlan {
+        layout::plan(&LayoutInput {
+            area: ratatui::layout::Rect::new(0, 0, w, h),
+            lyrics,
+            cover,
+            viz,
+            tracks,
+            cell_ratio: 2.0,
+        })
+    }
+
     #[test]
-    fn right_column_widths_follow_the_plan() {
-        // The track list stays at 34 (a third on narrow terminals).
-        assert_eq!(right_column_width(80, false), 34);
-        assert_eq!(right_column_width(200, false), 34);
-        assert_eq!(right_column_width(60, false), 20);
-        // Lyrics: about 40 %, between 34 and 64 columns.
-        assert_eq!(right_column_width(80, true), 34);
-        assert_eq!(right_column_width(100, true), 40);
-        assert_eq!(right_column_width(140, true), 56);
-        assert_eq!(right_column_width(200, true), 64);
-        assert_eq!(right_column_width(400, true), 64);
-        // The left column always keeps at least 20.
-        assert_eq!(right_column_width(50, true), 30);
-        assert!(right_column_width(30, true) <= 10);
-        assert_eq!(right_column_width(0, true), 0);
+    fn l_cycles_off_split_full_off() {
+        let mut m = LyricsMode::Off;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            m = next_lyrics_mode(m, false, true);
+            seen.push(m);
+        }
+        assert_eq!(
+            seen,
+            [
+                LyricsMode::Split,
+                LyricsMode::Full,
+                LyricsMode::Off,
+                LyricsMode::Split
+            ]
+        );
+    }
+
+    #[test]
+    fn l_skips_split_when_unavailable() {
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Off, false, false),
+            LyricsMode::Full
+        );
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Full, false, false),
+            LyricsMode::Off
+        );
+        // A split left over from a bigger window is drawn as full, so the
+        // next press turns the lyrics off instead of seeming to do nothing.
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Split, false, false),
+            LyricsMode::Off
+        );
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Split, false, true),
+            LyricsMode::Full
+        );
+    }
+
+    #[test]
+    fn l_toggles_in_the_lower_placement() {
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Off, true, true),
+            LyricsMode::Full
+        );
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Full, true, true),
+            LyricsMode::Off
+        );
+        assert_eq!(
+            next_lyrics_mode(LyricsMode::Split, true, true),
+            LyricsMode::Off
+        );
+        // The placement rule the key uses.
+        assert!(layout::lyrics_in_lower(CoverView::Off, VizKind::Off));
+        assert!(!layout::lyrics_in_lower(CoverView::Static, VizKind::Off));
+        assert!(!layout::lyrics_in_lower(CoverView::Off, VizKind::Vu));
+    }
+
+    #[test]
+    fn c_cycles_static_spin_off() {
+        let mut c = CoverView::Static;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            c = c.next();
+            seen.push(c);
+        }
+        assert_eq!(seen, [CoverView::Spin, CoverView::Off, CoverView::Static]);
+    }
+
+    #[test]
+    fn v_skips_discs_while_the_cover_spins() {
+        let spin = true;
+        let mut k = VizKind::Spectrum;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            k = k.next_allowed(spin);
+            seen.push(k);
+        }
+        assert_eq!(
+            seen,
+            [
+                VizKind::Vu,
+                VizKind::Scope,
+                VizKind::Off,
+                VizKind::Spectrum,
+                VizKind::Vu
+            ]
+        );
+        // Without the spin the discs are in the cycle.
+        assert_eq!(VizKind::Scope.next_allowed(false), VizKind::Discman);
+        assert_eq!(VizKind::Discman.next_allowed(false), VizKind::CoverDisc);
+        assert_eq!(VizKind::CoverDisc.next_allowed(false), VizKind::Off);
+        // Switching the cover to spin moves a disc kind on, others stay.
+        assert_eq!(VizKind::Discman.allowed(true), VizKind::Off);
+        assert_eq!(VizKind::CoverDisc.allowed(true), VizKind::Off);
+        assert_eq!(VizKind::Vu.allowed(true), VizKind::Vu);
+    }
+
+    #[test]
+    fn focus_only_lives_while_both_panes_are_visible() {
+        assert_eq!(effective_focus(Focus::Lyrics, true), Focus::Lyrics);
+        assert_eq!(effective_focus(Focus::Lyrics, false), Focus::Tracks);
+        assert_eq!(effective_focus(Focus::Tracks, true), Focus::Tracks);
+        // Split with enough room: both visible, Tab applies.
+        let p = plan_for(
+            120,
+            40,
+            LyricsMode::Split,
+            CoverView::Static,
+            VizKind::Spectrum,
+            3,
+        );
+        assert!(p.tracks_and_lyrics());
+        // Full and off: Tab has nothing to switch.
+        let p = plan_for(
+            120,
+            40,
+            LyricsMode::Full,
+            CoverView::Static,
+            VizKind::Spectrum,
+            3,
+        );
+        assert!(!p.tracks_and_lyrics());
+        let p = plan_for(
+            120,
+            40,
+            LyricsMode::Off,
+            CoverView::Static,
+            VizKind::Spectrum,
+            3,
+        );
+        assert!(!p.tracks_and_lyrics());
+        // Lyrics in the lower-left pane beside the full track list.
+        let p = plan_for(120, 40, LyricsMode::Full, CoverView::Off, VizKind::Off, 3);
+        assert!(p.tracks_and_lyrics());
+    }
+
+    #[test]
+    fn scroll_keys_route_by_focus() {
+        let cv = CoverView::Static;
+        let viz = VizKind::Spectrum;
+        // No lyrics: the tracks, whatever the stored focus says.
+        let p = plan_for(120, 40, LyricsMode::Off, cv, viz, 3);
+        assert_eq!(scroll_target_for(&p, Focus::Lyrics), Focus::Tracks);
+        // Full in the right column: the lyrics always get the keys.
+        let p = plan_for(120, 40, LyricsMode::Full, cv, viz, 3);
+        assert_eq!(scroll_target_for(&p, Focus::Tracks), Focus::Lyrics);
+        assert_eq!(scroll_target_for(&p, Focus::Lyrics), Focus::Lyrics);
+        // Split: the focused pane.
+        let p = plan_for(120, 40, LyricsMode::Split, cv, viz, 3);
+        assert_eq!(scroll_target_for(&p, Focus::Tracks), Focus::Tracks);
+        assert_eq!(scroll_target_for(&p, Focus::Lyrics), Focus::Lyrics);
+        // Lyrics below the left column: the focused pane as well.
+        let p = plan_for(120, 40, LyricsMode::Full, CoverView::Off, VizKind::Off, 3);
+        assert_eq!(scroll_target_for(&p, Focus::Tracks), Focus::Tracks);
+        assert_eq!(scroll_target_for(&p, Focus::Lyrics), Focus::Lyrics);
     }
 }
