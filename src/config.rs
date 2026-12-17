@@ -151,7 +151,6 @@ impl From<BoolOrString> for LyricsMode {
 impl LyricsMode {
     /// The `l` cycle off → split → full → off; `Split` is skipped (off →
     /// full) when `split_available` is false.
-    #[allow(dead_code)] // SKELETON: used by the app part.
     pub fn next(self, split_available: bool) -> Self {
         match self {
             LyricsMode::Off if split_available => LyricsMode::Split,
@@ -213,7 +212,6 @@ impl From<BoolOrString> for CoverView {
 
 impl CoverView {
     /// The `c` cycle static → spin → off → static.
-    #[allow(dead_code)] // SKELETON: used by the app part.
     pub fn next(self) -> Self {
         match self {
             CoverView::Static => CoverView::Spin,
