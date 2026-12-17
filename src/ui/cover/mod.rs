@@ -8,6 +8,8 @@
 
 pub mod ascii;
 pub mod braille;
+pub mod disc;
+pub mod spin;
 
 use image::RgbImage;
 use ratatui::buffer::Buffer;

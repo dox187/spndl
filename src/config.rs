@@ -338,7 +338,7 @@ fn default_file_contents() -> String {
         (
             "visualizer",
             d.visualizer.as_str().into(),
-            "v: spectrum | vu | scope | discman",
+            "v: spectrum | vu | scope | discman | coverdisc",
         ),
         ("mpris", d.mpris.into(), "media keys / playerctl over D-Bus"),
         ("rip_dir", d.rip_dir.as_str().into(), "where rips are saved"),

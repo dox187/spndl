@@ -629,14 +629,14 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<u32>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn register(id: u32) {
+pub(crate) fn register(id: u32) {
     let mut live = registry();
     if !live.contains(&id) {
         live.push(id);
     }
 }
 
-fn unregister(id: u32) {
+pub(crate) fn unregister(id: u32) {
     registry().retain(|&x| x != id);
 }
 
