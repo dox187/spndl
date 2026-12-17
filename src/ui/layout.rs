@@ -224,8 +224,9 @@ pub fn plan(input: &LayoutInput) -> LayoutPlan {
 ///   vertically when rows are left over.
 /// - A + another B: B always gets at least half the pane. Side by side, A
 ///   is the largest pixel-square in a column of at most
-///   [`COVER_MAX_SHARE`] of the pane width, centred vertically, and B gets
-///   every other column at full height; stacked, A is the largest
+///   [`COVER_MAX_SHARE`] of the pane width, at the pane's top-left corner
+///   (the rows under it stay empty), and B gets every other column at full
+///   height; stacked, A is the largest
 ///   pixel-square in a band of at most [`COVER_MAX_SHARE`] of the pane
 ///   height, centred horizontally, and B gets every other row at full
 ///   width. The orientation with the bigger A wins (a tie goes side by
@@ -266,11 +267,12 @@ fn lower_pane(
         return (Some(cover), Some(vu), None);
     }
 
-    // Side by side: the cover in a column of at most half the pane width.
+    // Side by side: the cover at the top of a column of at most half the
+    // pane width.
     let side = square(share(pane.width), pane.height, ratio)
         .filter(|&(w, _)| pane.width - w >= MIN_VIZ_WIDTH)
         .map(|(w, h)| {
-            let cover = Rect::new(pane.x, pane.y + (pane.height - h) / 2, w, h);
+            let cover = Rect::new(pane.x, pane.y, w, h);
             let viz = Rect::new(pane.x + w, pane.y, pane.width - w, pane.height);
             (cover, viz)
         });
@@ -507,6 +509,8 @@ mod tests {
             // Any other visualizer keeps at least half the pane.
             (Some(c), Some(v)) => {
                 if v.y == pane.y {
+                    // Beside: the cover at the pane's top-left corner.
+                    assert_eq!((c.x, c.y), (pane.x, pane.y), "{ctx}: cover {c:?}");
                     assert_eq!((v.x, v.right()), (c.right(), pane.right()), "{ctx}");
                     assert_eq!(v.height, pane.height, "{ctx}");
                     assert!(v.width * 2 >= pane.width, "{ctx}: {v:?} in {pane:?}");
@@ -645,7 +649,7 @@ mod tests {
         assert_eq!(p.empty, None);
 
         // Spectrum: a 23-column cover column holds a 22 × 12 cover (stacked
-        // would only give 7 rows), centred vertically; the spectrum gets the
+        // would only give 7 rows), at the top; the spectrum gets the
         // other 24 columns, more than half.
         let p = check(&input(
             80,
@@ -654,7 +658,7 @@ mod tests {
             CoverView::Static,
             VizKind::Spectrum,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 9, 22, 12)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 22, 12)));
         assert_eq!(p.visualizer, Some(Rect::new(22, 8, 24, 15)));
 
         // Ratio 2.3: 19 inner columns over 8 rows for the VU stack; 21 × 9
@@ -672,14 +676,14 @@ mod tests {
             ),
             2.3,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 10, 23, 11)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 23, 11)));
         assert_eq!(p.visualizer, Some(Rect::new(23, 8, 23, 15)));
     }
 
     #[test]
     fn exact_layout_at_120x40() {
         // Pane: 86 × 31. The cover column is 43 wide: 20 inner rows × 2 =
-        // 40 columns (+ borders), centred vertically; the spectrum gets 44.
+        // 40 columns (+ borders), at the top; the spectrum gets 44.
         let i = input(
             120,
             40,
@@ -688,11 +692,11 @@ mod tests {
             VizKind::Spectrum,
         );
         let p = check(&i);
-        assert_eq!(p.cover, Some(Rect::new(0, 12, 42, 22)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 42, 22)));
         assert_eq!(p.visualizer, Some(Rect::new(42, 8, 44, 31)));
         // Ratio 2.3: 17 inner rows, round(17 × 2.3) = 39 columns.
         let p = check(&with_ratio(i, 2.3));
-        assert_eq!(p.cover, Some(Rect::new(0, 14, 41, 19)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 41, 19)));
         assert_eq!(p.visualizer, Some(Rect::new(41, 8, 45, 31)));
     }
 
@@ -719,6 +723,8 @@ mod tests {
             assert!(c.width <= pane.width / 2, "{c:?}");
             assert!(v.width >= pane.width / 2, "{v:?}");
             assert_eq!(c.width + v.width, pane.width);
+            // The cover sits at the pane's top-left corner.
+            assert_eq!((c.x, c.y), (pane.x, pane.y), "{c:?}");
         }
         let p = check(&input(
             140,
@@ -727,7 +733,7 @@ mod tests {
             CoverView::Static,
             VizKind::Spectrum,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 15, 42, 22)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 42, 22)));
         assert_eq!(p.visualizer, Some(Rect::new(42, 8, 42, 36)));
     }
 
@@ -822,6 +828,7 @@ mod tests {
                             if beside {
                                 assert!(v.width * 2 >= w && v.width >= MIN_VIZ_WIDTH);
                                 assert_eq!(c.right(), v.x);
+                                assert_eq!((c.x, c.y), (pane.x, pane.y));
                             } else {
                                 assert!(v.height * 2 >= h && v.height >= MIN_VIZ_HEIGHT);
                                 assert_eq!(c.bottom(), v.y);
@@ -900,7 +907,7 @@ mod tests {
             CoverView::Static,
             VizKind::Discman,
         ));
-        assert_eq!(p.cover, Some(Rect::new(0, 12, 42, 22)));
+        assert_eq!(p.cover, Some(Rect::new(0, 8, 42, 22)));
         assert_eq!(p.visualizer, Some(Rect::new(42, 8, 44, 31)));
     }
 
