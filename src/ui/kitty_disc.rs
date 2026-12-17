@@ -257,7 +257,7 @@ pub struct KittyDisc {
     /// Jobs sent and not yet received back (any generation).
     outstanding: usize,
     link: Option<WorkerLink>,
-    /// The worker could not be started; frames are never made (the braille
+    /// The worker could not be started; frames are never made (the half-block
     /// spin stands in).
     worker_failed: bool,
     base: u32,
@@ -322,7 +322,7 @@ impl KittyDisc {
     /// The image ID to draw for `picture_id` in a `cols` × `rows` box at
     /// `angle`: the frame for that angle if it is uploaded (else the nearest
     /// uploaded frame of the same set), `None` while no frame of exactly
-    /// that box is uploaded (the braille spin stands in).
+    /// that box is uploaded (the half-block spin stands in).
     pub fn frame_id(&self, picture_id: u64, cols: u16, rows: u16, angle: f64) -> Option<u32> {
         let (cols, rows) = clamp(cols, rows);
         let set = self.set.as_ref()?;

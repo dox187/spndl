@@ -141,7 +141,8 @@ pub struct App {
     cover_rx: Receiver<CoverEvent>,
     /// Cover requests of the current disc still running.
     cover_pending: usize,
-    /// Cached text rendering (half block/braille/ASCII) of the cover box.
+    /// Cached text rendering (quarter block/half block/braille/ASCII) of the
+    /// cover box.
     pub cover_cache: RenderCache,
     kitty: Kitty,
     /// The square the kitty cover was drawn into last frame (kitty mode with

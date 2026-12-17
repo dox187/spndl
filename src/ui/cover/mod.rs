@@ -276,8 +276,8 @@ pub struct RenderKey {
     pub picture: u64,
 }
 
-/// Last braille/ASCII rendering, reused while its key stays the same (the
-/// loop runs at about 30 frames per second).
+/// Last text rendering (any mode but kitty), reused while its key stays the
+/// same (the loop runs at about 30 frames per second).
 #[derive(Default)]
 pub struct RenderCache {
     entry: Option<(RenderKey, Rendered)>,
