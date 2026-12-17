@@ -46,7 +46,9 @@ you need read access to the drive (usually the
   jump (type the number, press enter), shuffle, repeat off/track/disc,
   volume 0–100 %.
 - **Visualizers** (cycle with `v`): spectrum analyzer with peak-hold, stereo
-  VU meters, oscilloscope, and an ASCII Discman with a spinning CD.
+  VU meters, oscilloscope, an ASCII Discman with a spinning CD, and the
+  **cover disc**: the album cover cut into a CD (centre hole, hub ring, a
+  highlight that stays put) spinning in the lower-left pane. See below.
 - **Themes** (cycle with `t`): Hi-Fi Phosphor, Amber CRT, Vaporwave, Nord,
   Dracula — plus your own (see below).
 - **Metadata**: MusicBrainz lookup by disc ID (computed from the TOC per the
@@ -91,13 +93,13 @@ you need read access to the drive (usually the
 | `space` | play / pause | `s` | shuffle on/off |
 | `enter` | play selected track | `r` | repeat off/track/disc |
 | `x` | stop | `t` | next theme |
-| `n` / `p` | next / previous track | `v` | next visualizer |
+| `n` / `p` | next / previous track | `v` | next visualizer (incl. cover disc) |
 | `↑` / `↓` | select track | `e` | eject / close tray |
 | `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
 | `+` / `-` | volume | `q` | quit |
 | `c` | resume saved position | `R` | rip disc (audio / game / movie) |
-| `a` | cover on / off | `A` | next cover renderer (kitty / braille / ascii) |
+| `a` | cover on / off | `A` | next cover / cover disc renderer (kitty / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
 
 ## Requirements
@@ -134,7 +136,7 @@ a one-off and is never saved. Every field is optional:
 device = "/dev/sr0"
 theme = "hifi"          # loose match: "amber", "vaporwave", "nord", ...
 volume = 80             # 0-100
-visualizer = "spectrum" # spectrum | vu | scope | discman
+visualizer = "spectrum" # spectrum | vu | scope | discman | coverdisc
 mpris = true            # serve org.mpris.MediaPlayer2.spndl on the session bus
 rip_dir = "~/Discs"     # where rips land
 paranoia = "off"        # playback read checking: off | overlap | full
@@ -148,6 +150,26 @@ hardware player, fooyin, mpv or VLC. The other modes go through cdparanoia,
 which verifies what it reads but only writes in ~16 s bursts (it buffers
 ~2.7 MB internally), so the drive goes quiet for seconds at a time and
 track starts and seeks take several seconds.
+
+## Cover disc visualizer
+
+The last entry of the `v` cycle (`visualizer = "coverdisc"`) shows the album
+cover as a spinning CD: the cover's centre square, cut to a circle with a
+centre hole in a real CD's proportion and a plain hub ring around it. While it
+is active the separate cover box is hidden and the disc takes the whole
+lower-left pane. It turns half a revolution per second while the track plays,
+eases to a stop on pause or stop, and eases back up when playback resumes.
+Without a cover (none found, still loading, or `a` turned the cover off) the
+drawn Discman-style disc spins in its place.
+
+`A` switches the renderer for the cover and the cover disc alike. Braille and
+ASCII render each 3° step once and reuse it. In kitty mode up to 60
+pre-rotated frames are uploaded lazily, the first time each angle is needed,
+and switching frames sends no picture data; until a frame is ready the braille
+disc stands in. Over SSH (`SSH_CONNECTION` set) only 30 frames are used. If
+frame switching flickers in your terminal, `SPNDL_KITTY_SPIN=0` (or `off`,
+`false`, `no`) makes the kitty disc stand still on one frame; braille and
+ASCII keep spinning.
 
 ## User themes
 

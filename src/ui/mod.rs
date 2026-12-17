@@ -3,6 +3,7 @@
 
 pub mod cover;
 pub mod kitty;
+pub mod kitty_disc;
 pub mod lyrics;
 pub mod platformer;
 pub mod viz;
@@ -37,10 +38,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     );
     let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-    // Set again below only if the kitty cover is drawn this frame.
+    // Set again below only if the kitty cover (or cover disc) is drawn
+    // this frame.
     let prev_square = app.cover_square.take();
+    let prev_disc_square = app.disc_square.take();
     if app.disc.is_some() {
-        draw_main(f, app, &theme, main, prev_square);
+        draw_main(f, app, &theme, main, prev_square, prev_disc_square);
     } else {
         draw_empty(f, app, &theme, main);
     }
@@ -64,7 +67,14 @@ fn block<'a>(theme: &Theme, title: String) -> Block<'a> {
         .style(Style::new().bg(theme.bg))
 }
 
-fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_square: Option<Rect>) {
+fn draw_main(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    prev_square: Option<Rect>,
+    prev_disc_square: Option<Rect>,
+) {
     let right_w = crate::app::right_column_width(area.width, app.lyrics_on);
     let [left, right] =
         Layout::horizontal([Constraint::Min(20), Constraint::Length(right_w)]).areas(area);
@@ -84,8 +94,15 @@ fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_squar
         draw_tracks(f, app, theme, right);
     }
 
-    // Lower-left pane: cover box and visualizer (plan 3.3).
-    let (cover_area, viz_area) = split_lower(vz, app.cover_on, app.cell_ratio);
+    // Lower-left pane: cover box and visualizer (plan 3.3). The cover disc
+    // already shows the picture, so it hides the cover box and takes the
+    // whole pane.
+    let cover_disc = app.viz.kind == viz::VizKind::CoverDisc;
+    let (cover_area, viz_area) = split_lower(
+        vz,
+        cover_box_shown(app.cover_on, app.viz.kind),
+        app.cell_ratio,
+    );
     if let Some(ca) = cover_area {
         draw_cover(f, app, theme, ca, prev_square);
     }
@@ -93,9 +110,63 @@ fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect, prev_squar
         let vb = block(theme, format!(" ♫ {} ", app.viz.kind.name().to_uppercase()));
         let inner = vb.inner(va);
         f.render_widget(vb, va);
-        let info = app.now_info();
-        app.viz.render(inner, f.buffer_mut(), theme, info);
+        if cover_disc && app.cover.picture().is_some() {
+            draw_cover_disc(f, app, theme, inner, prev_disc_square);
+        } else {
+            let info = app.now_info();
+            app.viz.render(inner, f.buffer_mut(), theme, info);
+        }
     }
+}
+
+/// The cover disc visualizer with a picture (V1–V4). `inner` is the
+/// visualizer's inner area; `prev_disc_square` is where the kitty disc went
+/// last frame (its frames are made for that size). Kitty draws the frame for
+/// the current angle once one is uploaded; until then, and in the other
+/// modes, the braille/ASCII spin is drawn. Without a picture the caller uses
+/// `VizState::render`, which draws `viz::draw_disc()`.
+fn draw_cover_disc(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    inner: Rect,
+    prev_disc_square: Option<Rect>,
+) {
+    let Some(picture) = app.cover.picture().cloned() else {
+        return;
+    };
+    let mode = app.cover_mode();
+    let angle = app.viz.angle();
+    let square = cover::disc::disc_rect(inner.intersection(f.area()), app.cell_ratio);
+    let kitty_id = match (mode, prev_disc_square) {
+        (cover::CoverMode::Kitty, Some(sq)) if sq == square => {
+            app.kitty_disc_id(picture.id, sq.width, sq.height, angle)
+        }
+        _ => None,
+    };
+    if let Some(id) = kitty_id {
+        kitty::draw_placeholder(f.buffer_mut(), square, id);
+    } else {
+        cover::spin::draw(
+            f.buffer_mut(),
+            square,
+            theme,
+            &picture,
+            mode,
+            angle,
+            &mut app.spin_cache,
+        );
+    }
+    if mode == cover::CoverMode::Kitty {
+        app.disc_square = Some(square);
+    }
+}
+
+/// Whether the lower-left pane gets a separate cover box: only with the
+/// cover on and a visualizer other than the cover disc, which already shows
+/// the picture (plan 3.3, V5).
+fn cover_box_shown(cover_on: bool, kind: viz::VizKind) -> bool {
+    cover_on && kind != viz::VizKind::CoverDisc
 }
 
 /// Least width the visualizer needs to stay beside the cover box.
@@ -654,7 +725,12 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         ("space", "play / pause", "s", "shuffle on/off"),
         ("enter", "play selected track", "r", "repeat off/track/disc"),
         ("x", "stop", "t", "next theme"),
-        ("n / p", "next / previous track", "v", "next visualizer"),
+        (
+            "n / p",
+            "next / previous track",
+            "v",
+            "visualizer / cover disc",
+        ),
         ("↑ / ↓", "select track / scroll", "e", "eject / close tray"),
         ("← / →", "seek ±5 s", "1-99↵", "jump to track number"),
         ("< / >", "seek ±30 s", "?", "toggle this help"),
@@ -678,7 +754,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
             "Home/End",
             "lyrics top / bottom",
         ),
-        ("a", "cover on / off", "A", "next cover renderer"),
+        ("a", "cover on / off", "A", "cover / disc renderer"),
     ];
     let w = 72.min(area.width.saturating_sub(2));
     let h = (ROWS.len() as u16 + 4).min(area.height.saturating_sub(2));
@@ -746,6 +822,38 @@ mod tests {
         assert_eq!(split_lower(area, true, 2.0), (Some(area), None));
         // A huge ratio never overflows the pane.
         assert_eq!(split_lower(area, true, 1e9), (Some(area), None));
+    }
+
+    #[test]
+    fn the_cover_disc_hides_the_cover_box_and_takes_the_whole_pane() {
+        use viz::VizKind;
+        let area = Rect::new(0, 8, 60, 12);
+        assert!(!cover_box_shown(true, VizKind::CoverDisc));
+        assert!(!cover_box_shown(false, VizKind::CoverDisc));
+        assert_eq!(
+            split_lower(area, cover_box_shown(true, VizKind::CoverDisc), 2.0),
+            (None, Some(area))
+        );
+        for kind in [
+            VizKind::Spectrum,
+            VizKind::Vu,
+            VizKind::Scope,
+            VizKind::Discman,
+        ] {
+            assert!(cover_box_shown(true, kind), "{kind:?}");
+            assert!(!cover_box_shown(false, kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_disc_square_is_round_inside_the_whole_pane() {
+        // The visualizer's inner area of a 60 x 12 pane is 58 x 10; at cell
+        // ratio 2 the disc is 20 x 10 cells (pixel-square), centred.
+        let inner = Rect::new(1, 9, 58, 10);
+        let sq = cover::disc::disc_rect(inner, 2.0);
+        assert_eq!((sq.width, sq.height), (20, 10));
+        assert!(sq.x >= inner.x && sq.right() <= inner.right());
+        assert!(sq.y >= inner.y && sq.bottom() <= inner.bottom());
     }
 
     #[test]

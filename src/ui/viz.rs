@@ -1,6 +1,8 @@
-//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope, and an
-//! ASCII Discman-style portable player with a spinning CD in its window.
-//! All of them tap the same recent-sample buffer published by the player.
+//! Visualizers: spectrum analyzer, stereo VU meters, oscilloscope, an
+//! ASCII Discman-style portable player with a spinning CD in its window, and
+//! the spinning cover disc (plan phase 4). All of them tap the same
+//! recent-sample buffer published by the player; every disc drawing shares
+//! the spin angle kept in [`VizState`].
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +27,10 @@ pub enum VizKind {
     Vu,
     Scope,
     Discman,
+    /// The cover picture on a spinning disc (plan step V1). The picture
+    /// case is drawn by `ui::draw_cover_disc`; [`VizState::render`] only
+    /// draws the fallback disc (no cover, still loading, `cover = false`).
+    CoverDisc,
 }
 
 impl VizKind {
@@ -33,7 +39,8 @@ impl VizKind {
             VizKind::Spectrum => VizKind::Vu,
             VizKind::Vu => VizKind::Scope,
             VizKind::Scope => VizKind::Discman,
-            VizKind::Discman => VizKind::Spectrum,
+            VizKind::Discman => VizKind::CoverDisc,
+            VizKind::CoverDisc => VizKind::Spectrum,
         }
     }
 
@@ -43,6 +50,7 @@ impl VizKind {
             VizKind::Vu => "vu",
             VizKind::Scope => "scope",
             VizKind::Discman => "discman",
+            VizKind::CoverDisc => "coverdisc",
         }
     }
 
@@ -52,14 +60,23 @@ impl VizKind {
             "vu" => Some(VizKind::Vu),
             "scope" => Some(VizKind::Scope),
             "disc" | "discman" | "cd" => Some(VizKind::Discman),
+            "coverdisc" | "cover-disc" | "cover_disc" => Some(VizKind::CoverDisc),
             _ => None,
         }
     }
 }
 
+/// Spin speed of every disc drawing at full speed, in turns per second
+/// (V4: one kitty frame of 60 per tick at 30 fps is half a turn per second).
+pub const SPIN_REVS_PER_SEC: f64 = 0.5;
+
+/// Time the spin takes to get from standing to full speed and back.
+pub const SPIN_EASE_SECS: f32 = 0.5;
+
 /// Facts the visualizer shows on the Discman LCD.
 #[derive(Clone, Copy)]
 pub struct NowInfo {
+    /// Actually playing: false while paused or stopped.
     pub playing: bool,
     pub paused: bool,
     pub track_no: Option<u8>,
@@ -75,7 +92,10 @@ pub struct VizState {
     peaks: Vec<f32>,
     vu_level: [f32; 2],
     vu_peak: [f32; 2],
+    /// Spin angle in radians, `[0, TAU)`, clockwise on screen.
     angle: f64,
+    /// Eased spin speed, `0.0` (standing) ..= `1.0` (full speed).
+    spin: f32,
     samples: Vec<(f32, f32)>,
     last: Instant,
     dt: f32,
@@ -99,21 +119,54 @@ impl VizState {
             vu_level: [0.0; 2],
             vu_peak: [0.0; 2],
             angle: 0.0,
+            spin: 0.0,
             samples: Vec::with_capacity(4096),
             last: Instant::now(),
             dt: 0.0,
         }
     }
 
-    /// Copy the latest audio out of the player's tap; called once per frame.
-    pub fn update(&mut self, shared: &Shared) {
+    /// Copy the latest audio out of the player's tap and advance the spin;
+    /// called once per frame. `spinning` is true only while the track is
+    /// actually playing (not paused, not stopped).
+    pub fn update(&mut self, shared: &Shared, spinning: bool) {
         let now = Instant::now();
         self.dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
+        self.advance_spin(self.dt, spinning);
         if let Ok(v) = shared.viz.lock() {
             self.samples.clear();
             self.samples.extend(v.iter().copied());
         }
+    }
+
+    /// Ease the spin speed towards full (`spinning`) or standing over
+    /// [`SPIN_EASE_SECS`], then turn the angle by `dt` at that speed.
+    fn advance_spin(&mut self, dt: f32, spinning: bool) {
+        let step = if SPIN_EASE_SECS > 0.0 {
+            dt / SPIN_EASE_SECS
+        } else {
+            1.0
+        };
+        let target = if spinning { 1.0 } else { 0.0 };
+        self.spin = if self.spin < target {
+            (self.spin + step).min(target)
+        } else {
+            (self.spin - step).max(target)
+        };
+        let eased = smoothstep(self.spin) as f64;
+        self.angle = (self.angle + dt as f64 * std::f64::consts::TAU * SPIN_REVS_PER_SEC * eased)
+            .rem_euclid(std::f64::consts::TAU);
+    }
+
+    /// The shared spin angle in radians, `[0, TAU)`, clockwise on screen.
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    /// True while the disc turns at all (including the eased stop).
+    pub fn is_spinning(&self) -> bool {
+        self.spin > 0.0
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, info: NowInfo) {
@@ -125,6 +178,8 @@ impl VizState {
             VizKind::Vu => self.render_vu(area, buf, theme, info.playing),
             VizKind::Scope => self.render_scope(area, buf, theme),
             VizKind::Discman => self.render_discman(area, buf, theme, info),
+            // Without a cover: the drawn disc, sized to the whole pane.
+            VizKind::CoverDisc => draw_disc(buf, theme, area, self.angle, self.is_spinning()),
         }
     }
 
@@ -317,13 +372,10 @@ impl VizState {
     // -- Discman -----------------------------------------------------------
 
     fn render_discman(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, info: NowInfo) {
-        if info.playing {
-            // ~0.9 rev/s: fast enough to obviously spin, slow enough to track.
-            self.angle += self.dt as f64 * std::f64::consts::TAU * 0.9;
-        }
+        let spinning = self.is_spinning();
         if area.width < 30 || area.height < 11 {
             // Not enough room for the whole device: just the spinning disc.
-            draw_disc(buf, theme, area, self.angle, info.playing);
+            draw_disc(buf, theme, area, self.angle, spinning);
             return;
         }
 
@@ -424,8 +476,14 @@ impl VizState {
             width: btn_x.saturating_sub(bx + 3),
             height: bh.saturating_sub(5),
         };
-        draw_disc(buf, theme, win, self.angle, info.playing);
+        draw_disc(buf, theme, win, self.angle, spinning);
     }
+}
+
+/// `3t² - 2t³` on `[0, 1]`: soft start and soft stop of the spin.
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Draw a spinning CD into `area`. Iridescent shimmer plus a bright sheen
@@ -487,6 +545,79 @@ pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64,
                 }
             };
             buf.set_string(x, y, sym, style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_and_names_include_the_cover_disc() {
+        assert_eq!(VizKind::Discman.next(), VizKind::CoverDisc);
+        assert_eq!(VizKind::CoverDisc.next(), VizKind::Spectrum);
+        assert_eq!(VizKind::CoverDisc.name(), "coverdisc");
+        assert_eq!(VizKind::from_name("coverdisc"), Some(VizKind::CoverDisc));
+        assert_eq!(VizKind::from_name("CoverDisc"), Some(VizKind::CoverDisc));
+        // Every kind is reached from Spectrum and comes back.
+        let mut k = VizKind::Spectrum;
+        let mut seen = Vec::new();
+        loop {
+            seen.push(k);
+            assert_eq!(VizKind::from_name(k.name()), Some(k));
+            k = k.next();
+            if k == VizKind::Spectrum {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn spin_stands_while_not_playing() {
+        let mut v = VizState::new(VizKind::CoverDisc);
+        for _ in 0..30 {
+            v.advance_spin(0.033, false);
+        }
+        assert_eq!(v.angle(), 0.0);
+        assert!(!v.is_spinning());
+    }
+
+    #[test]
+    fn spin_eases_in_and_out() {
+        let mut v = VizState::new(VizKind::CoverDisc);
+        // The first step after start turns less than a full-speed step.
+        v.advance_spin(0.05, true);
+        let first = v.angle();
+        let full = 0.05 * std::f64::consts::TAU * SPIN_REVS_PER_SEC;
+        assert!(first > 0.0 && first < full * 0.5, "{first} vs {full}");
+        // After the ease time it runs at full speed.
+        for _ in 0..20 {
+            v.advance_spin(0.05, true);
+        }
+        let before = v.angle();
+        v.advance_spin(0.05, true);
+        let step = (v.angle() - before).rem_euclid(std::f64::consts::TAU);
+        assert!((step - full).abs() < 1e-6, "{step} vs {full}");
+        // Stopping keeps turning a little, then stands within the ease time.
+        v.advance_spin(0.05, false);
+        assert!(v.is_spinning());
+        for _ in 0..10 {
+            v.advance_spin(0.05, false);
+        }
+        assert!(!v.is_spinning());
+        let still = v.angle();
+        v.advance_spin(0.05, false);
+        assert_eq!(v.angle(), still);
+    }
+
+    #[test]
+    fn angle_wraps_into_one_turn() {
+        let mut v = VizState::new(VizKind::Discman);
+        for _ in 0..1000 {
+            v.advance_spin(0.1, true);
+            assert!((0.0..std::f64::consts::TAU).contains(&v.angle()));
         }
     }
 }

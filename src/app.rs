@@ -28,8 +28,10 @@ use crate::resume::ResumeStore;
 use crate::rip;
 use crate::theme::{self, Theme};
 use crate::ui;
+use crate::ui::cover::spin::SpinCache;
 use crate::ui::cover::{CoverMode, CoverState, RenderCache};
 use crate::ui::kitty::{Detection, Kitty};
+use crate::ui::kitty_disc::KittyDisc;
 use crate::ui::lyrics::LyricsView;
 use crate::ui::viz::{NowInfo, VizKind, VizState};
 
@@ -126,6 +128,13 @@ pub struct App {
     /// The square the kitty cover was drawn into last frame (kitty mode with
     /// a picture only); the upload is made for exactly this size.
     pub cover_square: Option<ratatui::layout::Rect>,
+    /// Cached braille/ASCII angle steps of the cover disc visualizer (V3).
+    pub spin_cache: SpinCache,
+    /// Kitty frames of the cover disc visualizer (V4).
+    kitty_disc: KittyDisc,
+    /// The square the kitty cover disc was drawn into last frame (kitty mode
+    /// with a picture only); its frames are made for exactly this size.
+    pub disc_square: Option<ratatui::layout::Rect>,
     /// Cell height / cell width, refreshed on every resize.
     pub cell_ratio: f64,
     status: Option<(String, Instant)>,
@@ -212,6 +221,9 @@ impl App {
             cover_cache: RenderCache::default(),
             kitty: Kitty::new(),
             cover_square: None,
+            spin_cache: SpinCache::default(),
+            kitty_disc: KittyDisc::new(),
+            disc_square: None,
             cell_ratio: ui::cover::cell_ratio(),
             status: None,
             frames: 0,
@@ -265,7 +277,8 @@ impl App {
             self.drain_events();
             self.sync_lyrics();
             self.update_mpris_now();
-            self.viz.update(&self.player.shared);
+            let spinning = self.now_info().playing;
+            self.viz.update(&self.player.shared, spinning);
             terminal.draw(|f| ui::draw(f, &mut self))?;
             // Kitty bytes go out between two draws, never during one.
             self.sync_kitty();
@@ -292,6 +305,7 @@ impl App {
         }
         self.player.send(Cmd::Stop);
         self.kitty_clear();
+        self.kitty_disc_clear();
         Ok(())
     }
 
@@ -436,7 +450,8 @@ impl App {
     pub fn now_info(&self) -> NowInfo {
         let state = self.player.shared.state();
         NowInfo {
-            playing: state != State::Stopped,
+            // Paused is not playing: the discs stand still while paused.
+            playing: state == State::Playing,
             paused: state == State::Paused,
             track_no: self.current.map(|i| self.track_number(i)),
             elapsed_secs: self.track_times().0,
@@ -1202,7 +1217,16 @@ impl App {
                 self.set_status(format!("theme: {name}"));
             }
             KeyCode::Char('v') => {
+                let was_disc = self.viz.kind == VizKind::CoverDisc;
                 self.viz.kind = self.viz.kind.next();
+                if was_disc {
+                    // Leaving the cover disc frees its frames.
+                    self.spin_cache.clear();
+                    self.kitty_disc_clear();
+                } else if self.viz.kind == VizKind::CoverDisc {
+                    // The cover box is hidden while the disc shows the cover.
+                    self.kitty_clear();
+                }
                 self.set_status(format!("visualizer: {}", self.viz.kind.name()));
             }
             KeyCode::Char('a') => self.toggle_cover(),
@@ -1228,6 +1252,12 @@ impl App {
     /// once its upload is done.
     pub fn kitty_ready_id(&self, picture_id: u64, cols: u16, rows: u16) -> Option<u32> {
         self.kitty.ready_id(picture_id, cols, rows)
+    }
+
+    /// The kitty frame ID to draw for `picture_id` in a `cols` × `rows`
+    /// cover disc box at `angle`, once such a frame is uploaded.
+    pub fn kitty_disc_id(&self, picture_id: u64, cols: u16, rows: u16, angle: f64) -> Option<u32> {
+        self.kitty_disc.frame_id(picture_id, cols, rows, angle)
     }
 
     /// Look the current disc's cover up, unless it is off, already shown, or
@@ -1261,7 +1291,9 @@ impl App {
         self.cover = CoverState::Idle;
         self.cover_pending = 0;
         self.cover_cache.clear();
+        self.spin_cache.clear();
         self.kitty_clear();
+        self.kitty_disc_clear();
     }
 
     /// Delete every kitty image. Only called outside `terminal.draw()`.
@@ -1269,6 +1301,17 @@ impl App {
         self.cover_square = None;
         let mut out = std::io::stdout().lock();
         if let Err(e) = self.kitty.clear(&mut out) {
+            drop(out);
+            self.set_status(format!("⚠ kitty: {e}"));
+        }
+    }
+
+    /// Delete every kitty cover disc frame. Only called outside
+    /// `terminal.draw()`.
+    fn kitty_disc_clear(&mut self) {
+        self.disc_square = None;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = self.kitty_disc.clear(&mut out) {
             drop(out);
             self.set_status(format!("⚠ kitty: {e}"));
         }
@@ -1283,6 +1326,7 @@ impl App {
         } else {
             self.cover = CoverState::Idle;
             self.kitty_clear();
+            self.kitty_disc_clear();
             self.set_status("cover off");
         }
     }
@@ -1293,6 +1337,7 @@ impl App {
         self.cover_renderer = mode.renderer();
         if mode != CoverMode::Kitty {
             self.kitty_clear();
+            self.kitty_disc_clear();
         }
         let note = if mode == CoverMode::Kitty && !self.kitty_auto {
             " (not detected, forced)"
@@ -1314,6 +1359,23 @@ impl App {
         if self.kitty.has_pending(now) {
             let mut out = std::io::stdout().lock();
             if let Err(e) = self.kitty.write_pending(&mut out, now) {
+                drop(out);
+                self.set_status(format!("⚠ kitty: {e}"));
+            }
+        }
+        // The cover disc's frames (V4), for the square drawn last frame.
+        if self.cover_on
+            && self.cover_mode() == CoverMode::Kitty
+            && self.viz.kind == VizKind::CoverDisc
+        {
+            if let (Some(p), Some(sq)) = (self.cover.picture(), self.disc_square) {
+                let angle = self.viz.angle();
+                self.kitty_disc.want(p, sq.width, sq.height, angle, now);
+            }
+        }
+        if self.kitty_disc.has_pending(now) {
+            let mut out = std::io::stdout().lock();
+            if let Err(e) = self.kitty_disc.write_pending(&mut out, now) {
                 drop(out);
                 self.set_status(format!("⚠ kitty: {e}"));
             }
@@ -1906,6 +1968,7 @@ mod tests {
             VizKind::Vu,
             VizKind::Scope,
             VizKind::Discman,
+            VizKind::CoverDisc,
         ] {
             assert_eq!(VizKind::from_name(kind.name()), Some(kind));
         }

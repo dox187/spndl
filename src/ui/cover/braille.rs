@@ -7,12 +7,16 @@ use super::{Glyph, Rendered, Rgb, Sampler};
 /// Dot bit for sub-position `(x, y)`, `x` in `0..2`, `y` in `0..4`.
 pub const DOT_BITS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-/// How grey levels become dots. Phase 4 adds `Ordered` (Bayer) for the
-/// spinning disc.
+/// How grey levels become dots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Dither {
+    /// Error diffusion: best for a still picture.
     #[default]
     FloydSteinberg,
+    /// Ordered (Bayer 8x8) dithering: the threshold depends only on the
+    /// sample position, so a moving picture does not crawl with a different
+    /// dot noise on every frame. Used by the spinning disc.
+    Ordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -82,6 +86,7 @@ pub fn render(sampler: &dyn Sampler, width: u16, height: u16, opts: Options) -> 
     }
     let dots = match opts.dither {
         Dither::FloydSteinberg => floyd_steinberg(&level, sw, sh),
+        Dither::Ordered => ordered(&level, sw, sh),
     };
 
     for r in 0..h {
@@ -133,6 +138,34 @@ fn stretch(level: &mut [Option<f32>]) {
     for v in level.iter_mut().flatten() {
         *v = ((*v - lo) / (hi - lo)).clamp(0.0, 1.0);
     }
+}
+
+/// 8x8 Bayer threshold matrix (values `0..64`).
+const BAYER8: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+/// Ordered dithering: a sample is on when its level exceeds the Bayer
+/// threshold at its grid position. Empty samples are never set.
+fn ordered(level: &[Option<f32>], sw: usize, sh: usize) -> Vec<bool> {
+    let mut dots = vec![false; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = y * sw + x;
+            if let Some(v) = level[i] {
+                let threshold = (BAYER8[y % 8][x % 8] as f32 + 0.5) / 64.0;
+                dots[i] = v > threshold;
+            }
+        }
+    }
+    dots
 }
 
 /// Floyd-Steinberg error diffusion (serpentine scan, threshold 0.5).
@@ -313,6 +346,65 @@ mod tests {
             (total * 2 / 5..=total * 3 / 5).contains(&dots),
             "{dots}/{total}"
         );
+    }
+
+    #[test]
+    fn bayer_matrix_is_a_permutation_of_0_to_63() {
+        let mut seen = [false; 64];
+        for row in BAYER8 {
+            for v in row {
+                assert!(!seen[v as usize], "duplicate {v}");
+                seen[v as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&b| b));
+    }
+
+    fn ordered_opts() -> Options {
+        Options {
+            dither: Dither::Ordered,
+            invert: false,
+        }
+    }
+
+    #[test]
+    fn ordered_dither_is_position_only_and_deterministic() {
+        let grad = |x: f32, y: f32| {
+            let v = ((x * 0.7 + y * 0.3) * 255.0) as u8;
+            Some([v, v, v])
+        };
+        let a = render(&grad, 6, 3, ordered_opts());
+        let b = render(&grad, 6, 3, ordered_opts());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ordered_dither_flat_levels() {
+        let flat = |c: Rgb| move |_: f32, _: f32| Some(c);
+        let white = render(&flat(WHITE), 2, 2, ordered_opts());
+        assert!(white.cells.iter().flatten().all(|g| g.ch == '\u{28FF}'));
+        let black = render(&flat(BLACK), 2, 2, ordered_opts());
+        assert!(black.cells.iter().flatten().all(|g| g.ch == '\u{2800}'));
+        // mid grey: about half of the dots
+        let mid = render(&flat([128, 128, 128]), 8, 4, ordered_opts());
+        let dots: u32 = mid
+            .cells
+            .iter()
+            .flatten()
+            .map(|g| (g.ch as u32 & 0xFF).count_ones())
+            .sum();
+        let total = 8 * 4 * 8;
+        assert!(
+            (total * 2 / 5..=total * 3 / 5).contains(&dots),
+            "{dots}/{total}"
+        );
+    }
+
+    #[test]
+    fn ordered_dither_never_sets_empty_samples() {
+        let s = |x: f32, _: f32| if x < 0.5 { Some(WHITE) } else { None };
+        let g = render(&s, 1, 1, ordered_opts()).cells[0].unwrap();
+        assert_eq!(g.ch, '\u{2847}');
     }
 
     #[test]

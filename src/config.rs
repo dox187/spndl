@@ -119,7 +119,7 @@ pub struct Config {
     pub theme: String,
     /// Startup volume, 0-100.
     pub volume: u8,
-    /// Startup visualizer: "spectrum" | "vu" | "scope" | "disc".
+    /// Startup visualizer: "spectrum" | "vu" | "scope" | "discman" | "coverdisc".
     pub visualizer: String,
     /// Serve the MPRIS D-Bus interface (media keys, playerctl).
     pub mpris: bool,
@@ -338,7 +338,7 @@ fn default_file_contents() -> String {
         (
             "visualizer",
             d.visualizer.as_str().into(),
-            "v: spectrum | vu | scope | discman",
+            "v: spectrum | vu | scope | discman | coverdisc",
         ),
         ("mpris", d.mpris.into(), "media keys / playerctl over D-Bus"),
         ("rip_dir", d.rip_dir.as_str().into(), "where rips are saved"),
