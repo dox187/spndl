@@ -82,6 +82,8 @@ pub struct NowInfo {
     pub track_no: Option<u8>,
     pub elapsed_secs: u64,
     pub volume: u8,
+    /// Cell height / width in pixels, for drawing round discs.
+    pub cell_ratio: f64,
 }
 
 pub struct VizState {
@@ -179,7 +181,14 @@ impl VizState {
             VizKind::Scope => self.render_scope(area, buf, theme),
             VizKind::Discman => self.render_discman(area, buf, theme, info),
             // Without a cover: the drawn disc, sized to the whole pane.
-            VizKind::CoverDisc => draw_disc(buf, theme, area, self.angle, self.is_spinning()),
+            VizKind::CoverDisc => draw_disc(
+                buf,
+                theme,
+                area,
+                self.angle,
+                self.is_spinning(),
+                info.cell_ratio,
+            ),
         }
     }
 
@@ -375,7 +384,7 @@ impl VizState {
         let spinning = self.is_spinning();
         if area.width < 30 || area.height < 11 {
             // Not enough room for the whole device: just the spinning disc.
-            draw_disc(buf, theme, area, self.angle, spinning);
+            draw_disc(buf, theme, area, self.angle, spinning, info.cell_ratio);
             return;
         }
 
@@ -476,7 +485,7 @@ impl VizState {
             width: btn_x.saturating_sub(bx + 3),
             height: bh.saturating_sub(5),
         };
-        draw_disc(buf, theme, win, self.angle, spinning);
+        draw_disc(buf, theme, win, self.angle, spinning, info.cell_ratio);
     }
 }
 
@@ -486,15 +495,36 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Draw a spinning CD into `area`. Iridescent shimmer plus a bright sheen
-/// wedge that sweeps around while playing.
-pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64, playing: bool) {
+/// Half-axes of the disc in cells for a pane of `area`: the disc is a circle
+/// in pixels, so its diameter is `min(width, height * cell_ratio)` pixel units
+/// (one unit = one cell width) and the vertical half-axis is that many units
+/// divided by the ratio again. Returns `(x_radius, y_radius)`.
+fn disc_radii(area: Rect, cell_ratio: f64) -> (f64, f64) {
+    let ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
+        cell_ratio
+    } else {
+        crate::ui::cover::DEFAULT_CELL_RATIO
+    };
+    let diameter = (area.width as f64).min(area.height as f64 * ratio);
+    let xr = diameter / 2.0;
+    (xr, xr / ratio)
+}
+
+/// Draw a spinning CD into `area`, always round in pixels (`cell_ratio` =
+/// cell height / width) and centred, whatever shape `area` has. Iridescent
+/// shimmer plus a bright sheen wedge that sweeps around while playing.
+pub(crate) fn draw_disc(
+    buf: &mut Buffer,
+    theme: &Theme,
+    area: Rect,
+    angle: f64,
+    playing: bool,
+    cell_ratio: f64,
+) {
     if area.width < 6 || area.height < 3 {
         return;
     }
-    let yr = (area.height as f64) / 2.0;
-    // Terminal cells are ~2x taller than wide.
-    let xr = (yr * 2.0).min(area.width as f64 / 2.0);
+    let (xr, yr) = disc_radii(area, cell_ratio);
     let cx = area.x as f64 + area.width as f64 / 2.0;
     let cy = area.y as f64 + area.height as f64 / 2.0;
 
@@ -552,6 +582,54 @@ pub(crate) fn draw_disc(buf: &mut Buffer, theme: &Theme, area: Rect, angle: f64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Painted extent of the disc in pixel units: (width, height * ratio).
+    fn painted_px(area: Rect, ratio: f64) -> (f64, f64) {
+        let mut buf = Buffer::empty(area);
+        let theme = crate::theme::builtins().remove(0);
+        draw_disc(&mut buf, &theme, area, 0.0, false, ratio);
+        let (mut x0, mut x1, mut y0, mut y1) = (u16::MAX, 0, u16::MAX, 0);
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if buf[(x, y)].symbol() != " " {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(x0 <= x1 && y0 <= y1, "nothing painted in {area:?}");
+        ((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64 * ratio)
+    }
+
+    #[test]
+    fn disc_is_round_in_narrow_tall_and_wide_short_panes() {
+        for ratio in [2.0, 2.3] {
+            for (w, h) in [(20u16, 40u16), (12, 30), (80, 10), (100, 14), (40, 20)] {
+                let area = Rect::new(3, 2, w, h);
+                let (pw, ph) = painted_px(area, ratio);
+                assert!(
+                    (pw - ph).abs() <= ratio + 1.0,
+                    "{w}x{h} @ {ratio}: {pw} px wide vs {ph} px high"
+                );
+                // Never stretched beyond the pane.
+                assert!(pw <= w as f64 && ph <= h as f64 * ratio + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn disc_radii_fit_the_limiting_side() {
+        // Narrow and tall: the width limits.
+        let (xr, yr) = disc_radii(Rect::new(0, 0, 20, 40), 2.0);
+        assert_eq!((xr, yr), (10.0, 5.0));
+        // Wide and short: the height limits.
+        let (xr, yr) = disc_radii(Rect::new(0, 0, 100, 10), 2.0);
+        assert_eq!((xr, yr), (10.0, 5.0));
+        // A bad ratio falls back to the default.
+        assert_eq!(disc_radii(Rect::new(0, 0, 20, 40), f64::NAN), (10.0, 5.0));
+    }
 
     #[test]
     fn cycle_and_names_include_the_cover_disc() {

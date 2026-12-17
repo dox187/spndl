@@ -188,6 +188,25 @@ mod tests {
     }
 
     #[test]
+    fn disc_rect_is_pixel_square_in_narrow_and_wide_panes() {
+        for ratio in [2.0, 2.3] {
+            for (w, h) in [(20u16, 40u16), (12, 30), (80, 10), (100, 14), (40, 20)] {
+                let area = Rect::new(1, 1, w, h);
+                let r = disc_rect(area, ratio);
+                let (pw, ph) = (r.width as f64, r.height as f64 * ratio);
+                assert!(
+                    (pw - ph).abs() <= ratio,
+                    "{w}x{h} @ {ratio}: {pw} px wide vs {ph} px high"
+                );
+                // Inside the pane and centred.
+                assert_eq!(r.intersection(area), r);
+                assert!((r.x - area.x).abs_diff(area.right() - r.right()) <= 1);
+                assert!((r.y - area.y).abs_diff(area.bottom() - r.bottom()) <= 1);
+            }
+        }
+    }
+
+    #[test]
     fn never_panics_on_bad_input() {
         let empty = RgbImage::new(0, 0);
         assert_eq!(disc_sample(&empty, 0.8, 0.5, 0.0), None);

@@ -102,7 +102,7 @@ pub fn cell_ratio() -> f64 {
 }
 
 /// The usual terminal cell is about twice as tall as it is wide.
-const DEFAULT_CELL_RATIO: f64 = 2.0;
+pub(crate) const DEFAULT_CELL_RATIO: f64 = 2.0;
 
 /// Cell height / cell width from the window size in cells and in pixels;
 /// `None` when any of the four is zero (pixel sizes not reported).
@@ -382,7 +382,7 @@ fn draw_placeholder(
         area
     };
     let square = fit_square(disc_area, ratio);
-    crate::ui::viz::draw_disc(buf, theme, square, 0.0, false);
+    crate::ui::viz::draw_disc(buf, theme, square, 0.0, false, ratio);
     if with_caption {
         let text: String = caption(state).chars().take(area.width as usize).collect();
         let len = text.chars().count() as u16;

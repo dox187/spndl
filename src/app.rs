@@ -456,6 +456,7 @@ impl App {
             track_no: self.current.map(|i| self.track_number(i)),
             elapsed_secs: self.track_times().0,
             volume: self.volume(),
+            cell_ratio: self.cell_ratio,
         }
     }
 
