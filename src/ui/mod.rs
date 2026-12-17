@@ -17,6 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, RipPanel};
 use crate::cd::DriveState;
@@ -577,7 +578,7 @@ fn status_hint(lyrics_on: bool, both_panes: bool) -> &'static str {
 }
 
 /// The longest prefix of `hint` that ends on a whole hint item and fits in
-/// `width` columns. Items are separated by three spaces; items are dropped
+/// `width` display columns. Items are separated by three spaces; items are dropped
 /// from the end, never cut mid-word. Empty when not even the first fits.
 fn fit_hint(hint: &str, width: usize) -> &str {
     let mut best = "";
@@ -587,7 +588,7 @@ fn fit_hint(hint: &str, width: usize) -> &str {
         .chain(std::iter::once(hint.len()));
     for end in ends {
         let cand = &hint[..end];
-        if cand.chars().count() <= width {
+        if cand.width() <= width {
             best = cand;
         } else {
             break;
@@ -614,12 +615,14 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         format!(" {} ▸ {} ", app.theme().name, app.viz.kind.name()),
         Style::new().fg(theme.dim),
     ));
-    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let right_w: usize = right.iter().map(Span::width).sum();
 
     let badge = " SPNDL ";
+    // One column kept free so the last hint item never touches the right side.
     let room = (area.width as usize)
-        .saturating_sub(badge.chars().count())
-        .saturating_sub(right_w);
+        .saturating_sub(badge.width())
+        .saturating_sub(right_w)
+        .saturating_sub(1);
     let hint = status_hint(
         app.lyrics_mode.is_on(),
         layout::plan(&app.layout_input()).tracks_and_lyrics(),

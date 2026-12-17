@@ -5,7 +5,7 @@ the drive and it plays it directly, shows the album, artist and track titles,
 draws a visualizer, and can show the album cover and synced lyrics next to
 the track list. One key rips the disc to tagged FLAC files.
 
-![spndl demo: visualizers, themes, synced lyrics, the album cover and the spinning cover disc while playing, then ripping a game disc and a DVD movie](assets/demo.gif)
+![spndl demo: the album cover in half-block and quarter-block, the spinning cover, the visualizers, synced lyrics and theme changes](assets/demo.gif)
 
 ## Install & run
 
@@ -91,10 +91,13 @@ elsewhere.
 Press `R` with an audio CD in the drive, choose **FLAC tracks** and press
 `enter`.
 
-- **Format:** one lossless FLAC file per track, tagged from the disc's
-  metadata (needs `cdparanoia` and `flac`).
+- **Format:** one lossless FLAC file per track (needs `cdparanoia` and
+  `flac`), tagged with title, artist, album, album artist, track number and
+  year from the disc's metadata.
 - **Where:** `rip_dir` in the config (default `~/Discs`), one folder per album:
-  `Artist - Album/01 - Title.flac`.
+  `Artist - Album/01 - Title.flac`. A disc without metadata goes to
+  `Unknown Artist - Audio CD <id>/01 - Track 01.flac`.
+- **Cancel:** press `esc` twice while it runs.
 
 It can also copy game and video discs, but that is not its main purpose.
 

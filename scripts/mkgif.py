@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -255,7 +256,13 @@ def parse_frame(text):
                 i += 2
                 continue
             cells.append((ch, fg, bg, bold))
+            if unicodedata.east_asian_width(ch) in ("W", "F"):
+                # tmux sends a double-width character once; it covers two
+                # cells, so the rest of the row keeps its column. The empty
+                # placeholder keeps the bg and draws nothing.
+                cells.append(("", fg, bg, bold))
             i += 1
+        del cells[COLS:]
         while len(cells) < COLS:
             cells.append((" ", DEFAULT_FG, DEFAULT_BG, False))
         rows.append(cells)
@@ -282,6 +289,10 @@ FALLBACKS = [p for p in (
     find_font(["DejaVuSans.ttf"], ["DejaVu Sans"], "fallback", False),
     find_font(["NotoSansMono-Regular.ttf"], ["Noto Sans Mono"], "fallback", False),
     find_font(["NotoSansSymbols2-Regular.ttf"], ["Noto Sans Symbols 2"], "fallback", False),
+    # CJK (the discman header): double-width glyphs.
+    find_font(["NotoSansMonoCJK-VF.ttc", "NotoSansCJK-Regular.ttc",
+               "DroidSansFallbackFull.ttf"],
+              ["Noto Sans Mono CJK JP", "Droid Sans Fallback"], "fallback", False),
 ) if p]
 from fontTools.ttLib import TTFont  # noqa: E402
 
@@ -339,13 +350,24 @@ def block_rects(ch):
 def render(rows):
     img = Image.new("RGB", (W, H), DEFAULT_BG)
     d = ImageDraw.Draw(img)
+    # The app leaves the bottom-right cell on the terminal's default bg; give it
+    # its left neighbour's bg so it does not show as a black notch.
+    last = rows[-1]
+    if last[-1][0] == " " and last[-1][2] == DEFAULT_BG:
+        last[-1] = (" ", last[-1][1], last[-2][2], False)
+    # Backgrounds first, glyphs second: a double-width glyph reaches into the
+    # next cell, whose bg must not paint over it.
+    for r, row in enumerate(rows):
+        y = r * CH
+        for c, (_, _, bg, _) in enumerate(row):
+            if bg != DEFAULT_BG:
+                x0, x1 = round(c * CW), round((c + 1) * CW)
+                d.rectangle([x0, y, x1 - 1, y + CH - 1], fill=bg)
     for r, row in enumerate(rows):
         y = r * CH
         for c, (ch, fg, bg, bold) in enumerate(row):
             x0, x1 = round(c * CW), round((c + 1) * CW)
-            if bg != DEFAULT_BG:
-                d.rectangle([x0, y, x1 - 1, y + CH - 1], fill=bg)
-            if ch == " ":
+            if ch in (" ", ""):
                 continue
             if ch in SHADES:
                 mix = SHADES[ch]
@@ -364,7 +386,14 @@ def render(rows):
                     if rx1 > rx0 and ry1 > ry0:
                         d.rectangle([rx0, ry0, rx1 - 1, ry1 - 1], fill=fg)
                 continue
-            d.text((x0, y), ch, font=font_for(ch, bold), fill=fg)
+            f = font_for(ch, bold)
+            if unicodedata.east_asian_width(ch) in ("W", "F"):
+                # Double width: centre the glyph across both cells.
+                span = round((c + 2) * CW) - x0
+                gx = x0 + max(0, (span - f.getlength(ch)) / 2)
+                d.text((gx, y), ch, font=f, fill=fg)
+                continue
+            d.text((x0, y), ch, font=f, fill=fg)
     return img
 
 
