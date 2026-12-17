@@ -10,7 +10,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::disc::{frame_angle, frame_index, DiscSampler};
-use super::{ascii, blit, braille, halfblock, is_light, CoverMode, Rendered};
+use super::{
+    ascii, background_rgb, blit, braille, halfblock, is_light, quarterblock, CoverMode, Rendered,
+    Rgb,
+};
 use crate::cover::Picture;
 use crate::theme::Theme;
 
@@ -18,7 +21,7 @@ use crate::theme::Theme;
 pub const SPIN_STEPS: usize = 120;
 
 /// What a cached set of spin frames depends on. `mode` is never `Kitty`
-/// (kitty without frames uses the braille stand-in).
+/// (kitty without frames uses the half-block stand-in).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpinKey {
     pub width: u16,
@@ -71,23 +74,25 @@ impl SpinCache {
 }
 
 /// Render one angle step of the disc into `width × height` cells.
-/// `mode` Kitty is rendered as braille.
+/// `mode` Kitty is rendered as braille. `invert` is the braille threshold
+/// for light themes, `bg` the theme background the quarter-block fit counts
+/// empty samples as.
 pub fn render_step(
     picture: &Picture,
     width: u16,
     height: u16,
     mode: CoverMode,
     invert: bool,
+    bg: Rgb,
     step: usize,
 ) -> Rendered {
-    let sampler = DiscSampler {
-        image: &picture.image,
-        angle: frame_angle(step, SPIN_STEPS),
-    };
+    let sampler = DiscSampler::new(&picture.image, frame_angle(step, SPIN_STEPS));
     match mode {
         CoverMode::Ascii => ascii::render(&sampler, width, height),
         // Plain colours, nothing to dither.
         CoverMode::Halfblock => halfblock::render(&sampler, width, height),
+        // Best fit per cell; deterministic, so frames do not shimmer.
+        CoverMode::Quarterblock => quarterblock::render(&sampler, width, height, bg),
         // Ordered dithering: a position-only threshold, so the dots do not
         // crawl from frame to frame the way error diffusion noise would.
         _ => braille::render(
@@ -102,8 +107,8 @@ pub fn render_step(
     }
 }
 
-/// Draw the disc at `angle` into the fitted `square` with the braille or
-/// ASCII renderer (`Kitty` = braille stand-in), through `cache`.
+/// Draw the disc at `angle` into the fitted `square` with a text renderer
+/// (`Kitty` = half-block stand-in), through `cache`.
 pub fn draw(
     buf: &mut Buffer,
     square: Rect,
@@ -117,7 +122,7 @@ pub fn draw(
         return;
     }
     let mode = if mode == CoverMode::Kitty {
-        CoverMode::Braille
+        CoverMode::Halfblock
     } else {
         mode
     };
@@ -130,8 +135,9 @@ pub fn draw(
     };
     let step = frame_index(angle, SPIN_STEPS);
     let invert = is_light(theme);
+    let bg = background_rgb(theme);
     let rendered = cache.get_or_render(key, step, || {
-        render_step(picture, square.width, square.height, mode, invert, step)
+        render_step(picture, square.width, square.height, mode, invert, bg, step)
     });
     blit(buf, square, rendered, theme.bg);
 }
@@ -142,6 +148,8 @@ mod tests {
     use crate::theme::builtins;
     use image::RgbImage;
     use std::cell::Cell;
+
+    const BG: Rgb = [10, 10, 20];
 
     fn picture(seed: u32) -> Picture {
         let img = RgbImage::from_fn(64, 48, |x, y| {
@@ -239,24 +247,30 @@ mod tests {
     fn render_step_has_the_requested_size_in_every_mode() {
         let pic = picture(1);
         for mode in [
+            CoverMode::Quarterblock,
             CoverMode::Halfblock,
             CoverMode::Braille,
             CoverMode::Ascii,
             CoverMode::Kitty,
         ] {
-            let r = render_step(&pic, 12, 6, mode, false, 5);
+            let r = render_step(&pic, 12, 6, mode, false, BG, 5);
             assert_eq!((r.width, r.height), (12, 6), "{mode:?}");
             assert_eq!(r.cells.len(), 72);
         }
-        let r = render_step(&pic, 0, 0, CoverMode::Braille, false, 0);
+        let r = render_step(&pic, 0, 0, CoverMode::Braille, false, BG, 0);
         assert!(r.cells.is_empty());
     }
 
     #[test]
     fn render_step_shows_a_disc_with_a_hole() {
         let pic = picture(1);
-        for mode in [CoverMode::Halfblock, CoverMode::Braille, CoverMode::Ascii] {
-            let r = render_step(&pic, 21, 11, mode, false, 0);
+        for mode in [
+            CoverMode::Quarterblock,
+            CoverMode::Halfblock,
+            CoverMode::Braille,
+            CoverMode::Ascii,
+        ] {
+            let r = render_step(&pic, 21, 11, mode, false, BG, 0);
             // corners are outside the disc, the middle of a side is on it
             assert!(r.get(0, 0).is_none(), "{mode:?} corner");
             assert!(r.get(20, 10).is_none(), "{mode:?} corner");
@@ -268,8 +282,16 @@ mod tests {
     #[test]
     fn halfblock_frames_differ_between_steps_and_use_both_colours() {
         let pic = picture(1);
-        let a = render_step(&pic, 21, 11, CoverMode::Halfblock, false, 0);
-        let b = render_step(&pic, 21, 11, CoverMode::Halfblock, false, SPIN_STEPS / 4);
+        let a = render_step(&pic, 21, 11, CoverMode::Halfblock, false, BG, 0);
+        let b = render_step(
+            &pic,
+            21,
+            11,
+            CoverMode::Halfblock,
+            false,
+            BG,
+            SPIN_STEPS / 4,
+        );
         assert_ne!(a, b);
         assert!(a
             .cells
@@ -280,18 +302,105 @@ mod tests {
     }
 
     #[test]
+    fn quarterblock_frames_differ_between_steps_and_use_block_glyphs() {
+        let pic = picture(1);
+        let a = render_step(&pic, 21, 11, CoverMode::Quarterblock, false, BG, 0);
+        let b = render_step(
+            &pic,
+            21,
+            11,
+            CoverMode::Quarterblock,
+            false,
+            BG,
+            SPIN_STEPS / 4,
+        );
+        assert_ne!(a, b);
+        let glyphs: Vec<char> = super::quarterblock::GLYPHS.iter().map(|g| g.0).collect();
+        assert!(a.cells.iter().flatten().all(|g| glyphs.contains(&g.ch)));
+        // The disc edge needs more than the two half blocks.
+        assert!(a
+            .cells
+            .iter()
+            .flatten()
+            .any(|g| g.ch != '\u{2580}' && g.ch != '\u{2584}' && g.ch != '\u{2588}'));
+        let again = render_step(&pic, 21, 11, CoverMode::Quarterblock, false, BG, 0);
+        assert_eq!(a, again, "deterministic");
+    }
+
+    /// Timing of the quarter-block renderer; run in a release build:
+    /// `cargo test --release -- --ignored --nocapture quarterblock_timing`.
+    #[test]
+    #[ignore]
+    fn quarterblock_timing() {
+        use std::time::Instant;
+        let img = RgbImage::from_fn(600, 600, |x, y| {
+            image::Rgb([
+                (x * 7 % 256) as u8,
+                (y * 3 % 256) as u8,
+                ((x ^ y) % 256) as u8,
+            ])
+        });
+        let pic = Picture::new(img, None);
+        let (w, h) = (60, 30);
+        let t = Instant::now();
+        let still = super::quarterblock::render(
+            &super::super::ImageSampler { image: &pic.image },
+            w,
+            h,
+            BG,
+        );
+        let still_t = t.elapsed();
+        let t = Instant::now();
+        let one = render_step(&pic, w, h, CoverMode::Quarterblock, false, BG, 7);
+        let disc_t = t.elapsed();
+        let t = Instant::now();
+        for step in 0..SPIN_STEPS {
+            std::hint::black_box(render_step(
+                &pic,
+                w,
+                h,
+                CoverMode::Quarterblock,
+                false,
+                BG,
+                step,
+            ));
+        }
+        let turn_t = t.elapsed();
+        let t = Instant::now();
+        for step in 0..SPIN_STEPS {
+            std::hint::black_box(render_step(
+                &pic,
+                w,
+                h,
+                CoverMode::Halfblock,
+                false,
+                BG,
+                step,
+            ));
+        }
+        let half_turn_t = t.elapsed();
+        std::hint::black_box((still, one));
+        println!(
+            "quarterblock {w}x{h}: still {still_t:?}, one disc step {disc_t:?}, \
+             {SPIN_STEPS}-step turn {turn_t:?} ({:?}/step); halfblock turn {half_turn_t:?}",
+            turn_t / SPIN_STEPS as u32
+        );
+        assert!(turn_t / (SPIN_STEPS as u32) < std::time::Duration::from_millis(33));
+    }
+
+    #[test]
     fn braille_frames_differ_between_steps() {
         let pic = picture(1);
-        let a = render_step(&pic, 21, 11, CoverMode::Braille, false, 0);
-        let b = render_step(&pic, 21, 11, CoverMode::Braille, false, SPIN_STEPS / 4);
+        let a = render_step(&pic, 21, 11, CoverMode::Braille, false, BG, 0);
+        let b = render_step(&pic, 21, 11, CoverMode::Braille, false, BG, SPIN_STEPS / 4);
         assert_ne!(a, b);
     }
 
     #[test]
     fn render_step_is_deterministic() {
         let pic = picture(2);
-        let a = render_step(&pic, 14, 7, CoverMode::Braille, false, 33);
-        let b = render_step(&pic, 14, 7, CoverMode::Braille, false, 33);
+        let a = render_step(&pic, 14, 7, CoverMode::Braille, false, BG, 33);
+        let b = render_step(&pic, 14, 7, CoverMode::Braille, false, BG, 33);
         assert_eq!(a, b);
     }
 
@@ -354,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn kitty_mode_uses_the_braille_stand_in() {
+    fn kitty_mode_uses_the_halfblock_stand_in() {
         let theme = builtins().into_iter().next().unwrap();
         let pic = picture(4);
         let square = Rect::new(0, 0, 14, 7);
@@ -370,12 +479,12 @@ mod tests {
             &mut cache,
         );
         assert_eq!(cache.len(), 1);
-        // asking again with Braille hits the same cached frame
+        // asking again with Halfblock hits the same cached frame
         let calls = Cell::new(0);
         let k = SpinKey {
             width: 14,
             height: 7,
-            mode: CoverMode::Braille,
+            mode: CoverMode::Halfblock,
             theme: theme.name.clone(),
             picture: pic.id,
         };

@@ -1,7 +1,8 @@
 //! Shared cover module (plan step C3): renderer choice, the square cover box,
 //! the sampler abstraction the text renderers read from, and their cache.
 //!
-//! The text renderers ([`ascii`], [`braille`], [`halfblock`]) take a [`Sampler`], not a
+//! The text renderers ([`ascii`], [`braille`], [`halfblock`], [`quarterblock`]) take a
+//! [`Sampler`], not a
 //! picture: the still cover passes [`ImageSampler`], the spinning cover disc
 //! of phase 4 passes a rotated, masked sampler. Both then share the same
 //! converters.
@@ -10,6 +11,7 @@ pub mod ascii;
 pub mod braille;
 pub mod disc;
 pub mod halfblock;
+pub mod quarterblock;
 pub mod spin;
 
 use image::RgbImage;
@@ -28,16 +30,19 @@ pub type Rgb = [u8; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CoverMode {
     Kitty,
+    Quarterblock,
     Halfblock,
     Braille,
     Ascii,
 }
 
 impl CoverMode {
-    /// The `A` cycle: kitty → halfblock → braille → ascii → kitty.
+    /// The `A` cycle: kitty → quarterblock → halfblock → braille → ascii →
+    /// kitty.
     pub fn next(self) -> Self {
         match self {
-            CoverMode::Kitty => CoverMode::Halfblock,
+            CoverMode::Kitty => CoverMode::Quarterblock,
+            CoverMode::Quarterblock => CoverMode::Halfblock,
             CoverMode::Halfblock => CoverMode::Braille,
             CoverMode::Braille => CoverMode::Ascii,
             CoverMode::Ascii => CoverMode::Kitty,
@@ -47,6 +52,7 @@ impl CoverMode {
     pub fn label(self) -> &'static str {
         match self {
             CoverMode::Kitty => "kitty",
+            CoverMode::Quarterblock => "quarterblock",
             CoverMode::Halfblock => "halfblock",
             CoverMode::Braille => "braille",
             CoverMode::Ascii => "ascii",
@@ -57,6 +63,7 @@ impl CoverMode {
     pub fn renderer(self) -> CoverRenderer {
         match self {
             CoverMode::Kitty => CoverRenderer::Kitty,
+            CoverMode::Quarterblock => CoverRenderer::Quarterblock,
             CoverMode::Halfblock => CoverRenderer::Halfblock,
             CoverMode::Braille => CoverRenderer::Braille,
             CoverMode::Ascii => CoverRenderer::Ascii,
@@ -65,12 +72,15 @@ impl CoverMode {
 
     /// `auto` → kitty when `kitty_auto` (detected, allow-listed, not under
     /// tmux), else half blocks (truecolour only, no graphics protocol
-    /// needed). An explicit choice is taken as is.
+    /// needed; quarter blocks rely on the terminal drawing quadrants and
+    /// eighths cleanly, so they are opt-in). An explicit choice is taken as
+    /// is.
     pub fn resolve(renderer: CoverRenderer, kitty_auto: bool) -> Self {
         match renderer {
             CoverRenderer::Auto if kitty_auto => CoverMode::Kitty,
             CoverRenderer::Auto => CoverMode::Halfblock,
             CoverRenderer::Kitty => CoverMode::Kitty,
+            CoverRenderer::Quarterblock => CoverMode::Quarterblock,
             CoverRenderer::Halfblock => CoverMode::Halfblock,
             CoverRenderer::Braille => CoverMode::Braille,
             CoverRenderer::Ascii => CoverMode::Ascii,
@@ -235,15 +245,25 @@ pub fn blit(buf: &mut Buffer, area: Rect, r: &Rendered, bg: Color) {
     }
 }
 
+/// The theme background as a colour, if it is one the renderers can know.
+fn theme_rgb(theme: &Theme) -> Option<Rgb> {
+    match theme.bg {
+        Color::Rgb(r, g, b) => Some([r, g, b]),
+        Color::White => Some([255, 255, 255]),
+        Color::Gray => Some([192, 192, 192]),
+        _ => None,
+    }
+}
+
 /// True when the theme's background is light (inverted braille threshold).
 pub fn is_light(theme: &Theme) -> bool {
-    let rgb = match theme.bg {
-        Color::Rgb(r, g, b) => [r, g, b],
-        Color::White => [255, 255, 255],
-        Color::Gray => [192, 192, 192],
-        _ => return false,
-    };
-    ascii::luminance(rgb) > 0.5
+    theme_rgb(theme).is_some_and(|rgb| ascii::luminance(rgb) > 0.5)
+}
+
+/// The theme background that empty samples count as in the quarter-block
+/// fit; black for a terminal-default background.
+pub fn background_rgb(theme: &Theme) -> Rgb {
+    theme_rgb(theme).unwrap_or([0, 0, 0])
 }
 
 /// Cache key of a text rendering.
@@ -286,7 +306,7 @@ impl RenderCache {
 /// - `Ready` + Braille/Ascii: cached text rendering in the fitted square.
 /// - `Ready` + Kitty with `kitty_id = Some(id)` (an upload matching the
 ///   fitted square's size exists): placeholder cells via
-///   [`crate::ui::kitty::draw_placeholder`]. With `None` the braille
+///   [`crate::ui::kitty::draw_placeholder`]. With `None` the half-block
 ///   rendering stands in until the upload is there.
 /// - Otherwise: `viz::draw_disc()` standing still with a caption.
 ///
@@ -330,9 +350,9 @@ fn draw_ready(
         crate::ui::kitty::draw_placeholder(buf, square, id);
         return;
     }
-    // Kitty without a finished upload: braille stands in.
+    // Kitty without a finished upload: half blocks stand in.
     let mode = if mode == CoverMode::Kitty {
-        CoverMode::Braille
+        CoverMode::Halfblock
     } else {
         mode
     };
@@ -350,6 +370,9 @@ fn draw_ready(
         match mode {
             CoverMode::Ascii => ascii::render(&sampler, square.width, square.height),
             CoverMode::Halfblock => halfblock::render(&sampler, square.width, square.height),
+            CoverMode::Quarterblock => {
+                quarterblock::render(&sampler, square.width, square.height, background_rgb(theme))
+            }
             _ => braille::render(
                 &sampler,
                 square.width,
@@ -677,6 +700,7 @@ mod tests {
         let state = CoverState::Ready(picture(64, 48));
         let area = Rect::new(1, 1, 50, 14);
         for mode in [
+            CoverMode::Quarterblock,
             CoverMode::Halfblock,
             CoverMode::Braille,
             CoverMode::Ascii,
@@ -730,8 +754,21 @@ mod tests {
             &mut cache,
             None,
         );
-        // Kitty without an upload is the braille stand-in.
-        assert_eq!(cache.entry.as_ref().unwrap().0.mode, CoverMode::Braille);
+        // Kitty without an upload is the half-block stand-in.
+        assert_eq!(cache.entry.as_ref().unwrap().0.mode, CoverMode::Halfblock);
+        draw(
+            &mut buf,
+            area,
+            &th,
+            &state,
+            CoverMode::Quarterblock,
+            &mut cache,
+            None,
+        );
+        assert_eq!(
+            cache.entry.as_ref().unwrap().0.mode,
+            CoverMode::Quarterblock
+        );
     }
 
     #[test]

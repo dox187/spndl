@@ -68,8 +68,8 @@ impl Repeat {
 }
 
 /// Cover renderer. Stored in the config as
-/// `cover_renderer = "auto" | "kitty" | "halfblock" | "braille" | "ascii"`; an unknown
-/// value reads as `Auto` instead of failing the whole file.
+/// `cover_renderer = "auto" | "kitty" | "quarterblock" | "halfblock" | "braille" |
+/// "ascii"`; an unknown value reads as `Auto` instead of failing the whole file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
 #[serde(from = "String")]
 pub enum CoverRenderer {
@@ -77,6 +77,7 @@ pub enum CoverRenderer {
     #[default]
     Auto,
     Kitty,
+    Quarterblock,
     Halfblock,
     Braille,
     Ascii,
@@ -94,6 +95,7 @@ impl CoverRenderer {
         match self {
             CoverRenderer::Auto => "auto",
             CoverRenderer::Kitty => "kitty",
+            CoverRenderer::Quarterblock => "quarterblock",
             CoverRenderer::Halfblock => "halfblock",
             CoverRenderer::Braille => "braille",
             CoverRenderer::Ascii => "ascii",
@@ -105,6 +107,7 @@ impl CoverRenderer {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(CoverRenderer::Auto),
             "kitty" => Some(CoverRenderer::Kitty),
+            "quarterblock" => Some(CoverRenderer::Quarterblock),
             "halfblock" => Some(CoverRenderer::Halfblock),
             "braille" => Some(CoverRenderer::Braille),
             "ascii" => Some(CoverRenderer::Ascii),
@@ -192,8 +195,8 @@ impl LyricsMode {
 /// picture on a spinning disc, or nothing. Stored in the config as
 /// `cover = "static" | "spin" | "off"`; old `true` reads as `Static`, old
 /// `false` as `Off`, an unknown string as `Static`. `Off` also means nothing
-/// is downloaded. The renderer (kitty / halfblock / braille / ascii) is
-/// separate: `cover_renderer` and `ui::cover::CoverMode`.
+/// is downloaded. The renderer (kitty / quarterblock / halfblock / braille /
+/// ascii) is separate: `cover_renderer` and `ui::cover::CoverMode`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
 #[serde(from = "BoolOrString")]
 pub enum CoverView {
@@ -277,7 +280,8 @@ pub struct Config {
     /// Cover view: "static" | "spin" | "off" (old `true` / `false`
     /// accepted); "off" also means nothing is downloaded.
     pub cover: CoverView,
-    /// Cover renderer: "auto" | "kitty" | "halfblock" | "braille" | "ascii".
+    /// Cover renderer: "auto" | "kitty" | "quarterblock" | "halfblock" | "braille" |
+    /// "ascii".
     pub cover_renderer: CoverRenderer,
     /// Global lyrics sync offset in milliseconds, added to the playback
     /// position (positive: lyrics shown earlier).
@@ -505,7 +509,7 @@ fn default_file_contents() -> String {
         (
             "cover_renderer",
             d.cover_renderer.label().into(),
-            "A: auto | kitty | halfblock | braille | ascii",
+            "A: auto | kitty | quarterblock | halfblock | braille | ascii",
         ),
         (
             "lyrics_offset_ms",
@@ -604,6 +608,7 @@ mod tests {
         for r in [
             CoverRenderer::Auto,
             CoverRenderer::Kitty,
+            CoverRenderer::Quarterblock,
             CoverRenderer::Halfblock,
             CoverRenderer::Braille,
             CoverRenderer::Ascii,
@@ -855,6 +860,42 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!("{original}lyrics = \"split\"\ncover = \"off\"\ncover_renderer = \"kitty\"\n")
+        );
+    }
+
+    #[test]
+    fn quarterblock_parses_and_saves() {
+        let c: Config = toml::from_str("cover_renderer = \"QuarterBlock\"").unwrap();
+        assert_eq!(c.cover_renderer, CoverRenderer::Quarterblock);
+        let tmp = TempDir::new("quarterblock");
+        let path = tmp.config();
+        Config::ensure_file(&path).unwrap();
+        let created = fs::read_to_string(&path).unwrap();
+        assert!(created.contains("auto | kitty | quarterblock | halfblock | braille | ascii"));
+        let prev = Settings::default();
+        let now = Settings {
+            cover_renderer: CoverRenderer::Quarterblock,
+            ..prev.clone()
+        };
+        assert!(Config::save_changes(&path, &prev, &now).unwrap());
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("cover_renderer = \"quarterblock\" "),
+            "{saved}"
+        );
+        assert_eq!(
+            Config::load_from(&path).cover_renderer,
+            CoverRenderer::Quarterblock
+        );
+        // and back to halfblock
+        let back = Settings {
+            cover_renderer: CoverRenderer::Halfblock,
+            ..now.clone()
+        };
+        assert!(Config::save_changes(&path, &now, &back).unwrap());
+        assert_eq!(
+            Config::load_from(&path).cover_renderer,
+            CoverRenderer::Halfblock
         );
     }
 

@@ -168,8 +168,8 @@ fn recolor_border(buf: &mut Buffer, area: Rect, color: Color) {
 /// pane's inner area; `prev_disc_square` is where the kitty disc went
 /// last frame (its frames are made for that size). Kitty draws the frame for
 /// the current angle once one is uploaded; until then, and in the other
-/// modes, the text spin (half block, braille or ASCII) is drawn. Without a
-/// picture the caller draws `viz::draw_disc()` instead.
+/// modes, the text spin (quarter block, half block, braille or ASCII) is
+/// drawn. Without a picture the caller draws `viz::draw_disc()` instead.
 fn draw_cover_disc(
     f: &mut Frame,
     app: &mut App,

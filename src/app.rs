@@ -1504,7 +1504,8 @@ impl App {
         self.set_status(format!("cover: {}", next.label()));
     }
 
-    /// The `A` key: kitty → halfblock → braille → ascii, saved as an explicit choice.
+    /// The `A` key: kitty → quarterblock → halfblock → braille → ascii, saved as
+    /// an explicit choice.
     fn next_cover_renderer(&mut self) {
         let mode = self.cover_mode().next();
         self.cover_renderer = mode.renderer();
@@ -2458,6 +2459,7 @@ mod tests {
     fn saved_cover_renderer_round_trips() {
         for mode in [
             CoverMode::Kitty,
+            CoverMode::Quarterblock,
             CoverMode::Halfblock,
             CoverMode::Braille,
             CoverMode::Ascii,
@@ -2479,13 +2481,14 @@ mod tests {
     fn the_cover_renderer_cycle_order() {
         let mut m = CoverMode::Kitty;
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             m = m.next();
             seen.push(m);
         }
         assert_eq!(
             seen,
             [
+                CoverMode::Quarterblock,
                 CoverMode::Halfblock,
                 CoverMode::Braille,
                 CoverMode::Ascii,
