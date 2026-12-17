@@ -321,8 +321,9 @@ impl Ring {
     }
 }
 
-/// Fill one output block from the ring: volume, visualizer tap, position
-/// count, track switch at markers, underrun count. `out` is interleaved with
+/// Fill one output block from the ring: visualizer tap (fed the samples
+/// before the volume, so the volume never affects the visualizers), volume,
+/// position count, track switch at markers, underrun count. `out` is interleaved with
 /// `channels` channels (mono gets the L/R average, extra channels silence).
 /// This is the whole body of the cpal callback.
 pub(crate) fn render(shared: &Shared, ring: &Mutex<Ring>, out: &mut [f32], channels: usize) {
@@ -361,6 +362,12 @@ pub(crate) fn render(shared: &Shared, ring: &Mutex<Ring>, out: &mut [f32], chann
                 d.push(dump::to_s16(l));
                 d.push(dump::to_s16(r));
             }
+            if let Some(v) = viz.as_deref_mut() {
+                if v.len() >= VIZ_CAP {
+                    v.pop_front();
+                }
+                v.push_back((l, r));
+            }
             let (l, r) = (l * gain, r * gain);
             if channels == 1 {
                 frame[0] = (l + r) * 0.5;
@@ -370,12 +377,6 @@ pub(crate) fn render(shared: &Shared, ring: &Mutex<Ring>, out: &mut [f32], chann
                 for s in &mut frame[2..] {
                     *s = 0.0;
                 }
-            }
-            if let Some(v) = viz.as_deref_mut() {
-                if v.len() >= VIZ_CAP {
-                    v.pop_front();
-                }
-                v.push_back((l, r));
             }
             consumed += 1;
         } else {
@@ -906,6 +907,36 @@ mod tests {
         let snap = h.shared.snapshot();
         assert_eq!(snap.track_index, 3);
         assert_eq!(snap.pos_frames, DISC[3]);
+    }
+
+    /// Requirement 7: the visualizer tap is fed before the volume. The same
+    /// ring content gives an identical tap at any volume, while the output is
+    /// scaled by the volume curve.
+    #[test]
+    fn visualizer_tap_ignores_the_volume() {
+        let src: Vec<f32> = (0..64).map(|i| 0.01 + i as f32 * 0.01).collect();
+        let mut reference: Option<Vec<(f32, f32)>> = None;
+        for volume in [100u8, 30, 0] {
+            let h = harness(1000);
+            h.shared.volume.store(volume, Relaxed);
+            h.shared.set_state(State::Playing);
+            h.shared.primed.store(true, Relaxed);
+            h.ring.lock().unwrap().samples.extend(src.iter().copied());
+            let mut buf = vec![0f32; src.len()];
+            render(&h.shared, &h.ring, &mut buf, 2);
+            let tap: Vec<(f32, f32)> = h.shared.viz.lock().unwrap().iter().copied().collect();
+            let want: Vec<(f32, f32)> = src.chunks(2).map(|c| (c[0], c[1])).collect();
+            assert_eq!(tap, want, "volume {volume}: tap is the raw source");
+            match &reference {
+                Some(r) => assert_eq!(&tap, r, "volume {volume}: tap differs from volume 100"),
+                None => reference = Some(tap),
+            }
+            let vol = volume as f32 / 100.0;
+            let gain = vol * vol;
+            for (o, s) in buf.iter().zip(&src) {
+                assert_eq!(*o, s * gain, "volume {volume}: output is scaled");
+            }
+        }
     }
 
     #[test]
