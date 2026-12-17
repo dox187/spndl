@@ -113,8 +113,7 @@ pub fn effective_ratio(cell_ratio: f64) -> f64 {
 }
 
 /// Whether the lower-left pane gets a cover box: whenever the cover is on,
-/// whatever the visualizer (the cover disc visualizer included: c and v are
-/// independent).
+/// whatever the visualizer (c and v are independent).
 pub fn cover_box_shown(cover: CoverView) -> bool {
     cover.is_on()
 }
@@ -368,7 +367,7 @@ mod tests {
         assert!(!lyrics_in_lower(CoverView::Static, VizKind::Off));
         assert!(!lyrics_in_lower(CoverView::Spin, VizKind::Off));
         assert!(!lyrics_in_lower(CoverView::Off, VizKind::Vu));
-        assert!(!lyrics_in_lower(CoverView::Static, VizKind::CoverDisc));
+        assert!(!lyrics_in_lower(CoverView::Static, VizKind::Discman));
     }
 
     #[test]
@@ -392,7 +391,7 @@ mod tests {
     const VIZ: [VizKind; 4] = [
         VizKind::Vu,
         VizKind::Spectrum,
-        VizKind::CoverDisc,
+        VizKind::Discman,
         VizKind::Off,
     ];
     const LYRICS: [LyricsMode; 3] = [LyricsMode::Off, LyricsMode::Split, LyricsMode::Full];
@@ -806,7 +805,7 @@ mod tests {
             for h in 1..=60u16 {
                 for ratio in RATIOS {
                     let pane = Rect::new(2, 3, w, h);
-                    for viz in [VizKind::Spectrum, VizKind::CoverDisc, VizKind::Vu] {
+                    for viz in [VizKind::Spectrum, VizKind::Discman, VizKind::Vu] {
                         let (c, v, e) = lower_pane(pane, true, viz, ratio);
                         let all: Vec<Rect> = [c, v, e].into_iter().flatten().collect();
                         for (k, r) in all.iter().enumerate() {
@@ -892,14 +891,14 @@ mod tests {
     }
 
     #[test]
-    fn static_cover_and_cover_disc_are_both_shown() {
+    fn static_cover_and_discman_are_both_shown() {
         // Laid out like any other visualizer beside the cover.
         let p = check(&input(
             120,
             40,
             LyricsMode::Off,
             CoverView::Static,
-            VizKind::CoverDisc,
+            VizKind::Discman,
         ));
         assert_eq!(p.cover, Some(Rect::new(0, 12, 42, 22)));
         assert_eq!(p.visualizer, Some(Rect::new(42, 8, 44, 31)));

@@ -1,4 +1,5 @@
-//! The spinning cover disc in the text renderers (plan step V3).
+//! The spinning cover disc (`c` spin mode) in the text renderers (plan step
+//! V3).
 //!
 //! Every frame is sampled through [`DiscSampler`] at the current angle and
 //! converted as for the still cover. The angle is quantized to

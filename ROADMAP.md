@@ -44,8 +44,8 @@ they add per unit of effort; within a tier, items are independent.
 - ~~**Lyrics**~~ — done: LRCLIB lookup, time-synced lyrics that scroll with
   the song (`[` / `]` adjust the sync per track) or plain lyrics scrolled by
   hand; `l` toggles the pane.
-- ~~**Cover disc visualizer**~~ — done: the cover cut into a spinning CD as
-  the last `v` visualizer (kitty pre-rotated frames, braille/ASCII cached
+- ~~**Spinning cover disc**~~ — done: the cover cut into a spinning CD as
+  the cover's spin mode (`c`; kitty pre-rotated frames, braille/ASCII cached
   steps), easing on pause and stop.
 - **Program mode + A-B repeat** — classic CD-player track programming
   (`P` to queue an order) and A-B loop within a track.

@@ -4,7 +4,7 @@
 //! The text renderers ([`ascii`], [`braille`], [`halfblock`], [`quarterblock`]) take a
 //! [`Sampler`], not a
 //! picture: the still cover passes [`ImageSampler`], the spinning cover disc
-//! of phase 4 passes a rotated, masked sampler. Both then share the same
+//! (`c` spin mode) passes a rotated, masked sampler. Both then share the same
 //! converters.
 
 pub mod ascii;
