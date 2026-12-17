@@ -3,7 +3,7 @@
 A flashy, full-featured audio-CD player — and disc ripper — for the terminal.
 Rust + ratatui.
 
-![spndl demo: visualizers and themes while playing, then ripping a game disc (with the ASCII platformer) and a DVD movie](assets/demo.gif)
+![spndl demo: visualizers, themes, synced lyrics, the album cover and the spinning cover disc while playing, then ripping a game disc (with the ASCII platformer) and a DVD movie](assets/demo.gif)
 
 spndl reads audio straight off the disc (the kernel's raw CD-DA reads, the
 way a hardware player or fooyin does) and plays the PCM stream itself through
@@ -58,6 +58,13 @@ you need read access to the drive (usually the
   are retried after 3 s, 10 s, 30 s, then every 60 s while the disc stays in,
   and `m` looks the disc up again by hand, skipping the cache. Unknown discs
   show "Audio CD" / "Track N". The UI never blocks on the network.
+- **Lyrics** (`l`): time-synced lyrics from [LRCLIB](https://lrclib.net)
+  replace the track list, scrolling with the song; plain lyrics scroll by
+  hand. Off by default. See "Lyrics" below.
+- **Cover**: the album cover in the lower-left pane, from the Cover Art
+  Archive (or your own picture), drawn with kitty graphics where the terminal
+  supports them and with braille or ASCII cells elsewhere; also the
+  `mpris:artUrl` for desktop widgets. `a` toggles it, `A` switches renderer.
 - Auto-detects disc insertion/removal and tray state (polled ~1 s); `e`
   ejects / closes the tray.
 - **MPRIS**: media keys, `playerctl`, desktop widgets and anything else on
@@ -94,13 +101,15 @@ you need read access to the drive (usually the
 | `enter` | play selected track | `r` | repeat off/track/disc |
 | `x` | stop | `t` | next theme |
 | `n` / `p` | next / previous track | `v` | next visualizer (incl. cover disc) |
-| `↑` / `↓` | select track | `e` | eject / close tray |
+| `↑` / `↓` (or `k` / `j`) | select track (scroll lyrics) | `e` | eject / close tray |
 | `←` / `→` | seek ±5 s | `1`–`99` `⏎` | jump to track |
 | `<` / `>` (or shift+←/→) | seek ±30 s | `?` | help overlay |
-| `+` / `-` | volume | `q` | quit |
+| `+` / `-` (or `=` / `_`) | volume | `q` | quit |
 | `c` | resume saved position | `R` | rip disc (audio / game / movie) |
 | `a` | cover on / off | `A` | next cover / cover disc renderer (kitty / braille / ascii) |
 | `m` | look metadata up again | `D` | demo: cycle disc type |
+| `l` | track list ⇄ lyrics | `[` / `]` | lyrics earlier / later by 0.25 s |
+| `PgUp` / `PgDn` | scroll lyrics | `Home` / `End` | lyrics to top / bottom |
 
 ## Requirements
 
@@ -125,10 +134,11 @@ cargo test                # TOC math, MusicBrainz disc-ID spec vector, etc.
 creates it at first start with every key at its default and a comment per
 key, and never replaces an existing file. From then on it follows the
 interface: theme (`t`), volume (`+` / `-`, also via MPRIS), visualizer (`v`),
-shuffle (`s`) and repeat (`r`) are written back once a second when they change,
-and on quit. Only the changed keys are touched; your comments, key order and
-any keys spndl does not know are kept, and the file is read again before each
-write, so edits made while spndl runs survive. A file that does not parse is
+shuffle (`s`), repeat (`r`), lyrics (`l`), cover (`a`) and cover_renderer (`A`)
+are written back once a second when they change, and on quit. Only the
+changed keys are touched; your comments, key order and any keys spndl does not
+know are kept, and the file is read again before each write, so edits made
+while spndl runs survive. A file that does not parse is
 never overwritten; the status line says so instead. `-d` on the command line is
 a one-off and is never saved. Every field is optional:
 
@@ -142,7 +152,14 @@ rip_dir = "~/Discs"     # where rips land
 paranoia = "off"        # playback read checking: off | overlap | full
 shuffle = false         # s
 repeat = "off"          # r: off | track | disc
+lyrics = false          # l: lyrics pane shown; lookups only while it is shown
+cover = true            # a: cover shown; false also means nothing is downloaded
+cover_renderer = "auto" # A: auto | kitty | braille | ascii
+lyrics_offset_ms = 0    # global lyrics sync offset; positive = lyrics earlier
 ```
+
+`lyrics_offset_ms` is set by hand only and never written back; the per-track
+offset you set with `[` / `]` lives in the lyrics cache.
 
 `paranoia` only affects playback; rips always use full paranoia. With
 `"off"` spndl reads the drive itself, a third of a second at a time, like a
@@ -150,6 +167,50 @@ hardware player, fooyin, mpv or VLC. The other modes go through cdparanoia,
 which verifies what it reads but only writes in ~16 s bursts (it buffers
 ~2.7 MB internally), so the drive goes quiet for seconds at a time and
 track starts and seeks take several seconds.
+
+## Lyrics
+
+`l` swaps the track list for the lyrics of the playing track (`lyrics = true`
+in the config starts with the pane shown). Lyrics come from
+[LRCLIB](https://lrclib.net), a free community database, looked up by artist,
+title, album and length once the disc's metadata is known, and cached under
+`~/.cache/spndl/lyrics/`. Lookups happen only while the pane is shown.
+
+- **Synced** lyrics (LRC timestamps) are centred on the current line and
+  scroll smoothly with the song. If they feel early or late, `[` / `]` shift
+  them by 0.25 s; the offset is saved for that track.
+- **Plain** lyrics have no timing: they stay put and scroll by hand with
+  `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End`.
+- Instrumental tracks, tracks LRCLIB does not know, discs without metadata and
+  network errors each get a short note instead. A "not found" answer is
+  remembered for 7 days.
+
+The plain demo disc generates its own lyrics and makes no request; with
+`--disc-id` lyrics are looked up for real.
+
+## Network services
+
+spndl has no account, no API key and sends nothing personal. Every request
+carries the User-Agent `spndl/<version> (<repository URL>)`. It talks to:
+
+| Service | What for | When | Switch off |
+|---------|----------|------|------------|
+| `musicbrainz.org` | disc lookup by the disc ID derived from the TOC; release search for a cover | whenever a real disc is read | no switch |
+| `gnudb.gnudb.org` (plain http) | CDDB fallback by CDDB disc ID | when MusicBrainz has no match | no switch |
+| `lrclib.net` | lyrics: artist, title, album, length | only while the lyrics pane is shown | `lyrics = false` |
+| `coverartarchive.org` | the cover picture | when `cover = true` | `cover = false` |
+
+`lyrics = false` (the default) stops all LRCLIB requests; `cover = false`
+stops Cover Art Archive requests and the cover-related MusicBrainz search.
+The disc metadata lookups (MusicBrainz, gnudb) have no switch: they are how
+spndl learns what is in the drive, and they happen whenever a disc is read.
+Results are cached under `~/.cache/spndl/` (metadata, `lyrics/`, `covers/`),
+so a disc is fetched once. To use your own cover, put a picture at
+`~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file always wins
+over a download. The plain demo disc (`--demo`) makes no network requests.
+`--demo --disc-id` treats the disc as real: it fetches the TOC and metadata
+(MusicBrainz, possibly gnudb), and lyrics and cover are looked up as for a real
+disc, subject to `lyrics` / `cover`.
 
 ## Cover disc visualizer
 
