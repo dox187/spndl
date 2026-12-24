@@ -2,9 +2,10 @@
 //!
 //! Order: a local file in the cache (the user's own picture always wins), the
 //! Cover Art Archive front image of every entry of `DiscMeta::cover_releases`
-//! in order, the release group's front image, and for discs without IDs
-//! (freedb data from CTDB) a MusicBrainz release search. No picture at all
-//! leaves a negative marker that expires after 14 days.
+//! in order, the release group's front image, for discs without IDs (freedb
+//! data from CTDB) a MusicBrainz release search, and last an iTunes album
+//! search. No picture at all leaves a negative marker that expires after 14
+//! days.
 //!
 //! The thread decodes and downscales, so the interface receives a ready
 //! [`Picture`]. Nothing here runs unless the caller asks: the app does not
@@ -31,6 +32,8 @@ pub const NEGATIVE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 pub const CAA_BASE: &str = "https://coverartarchive.org";
 pub const MB_BASE: &str = "https://musicbrainz.org/ws/2";
+/// Apple's public album search; needs no key.
+pub const ITUNES_SEARCH: &str = "https://itunes.apple.com/search";
 
 /// A decoded cover, ready for every renderer.
 #[derive(Clone, Debug)]
@@ -109,7 +112,7 @@ impl CoverEvent {
 pub trait Fetcher {
     /// GET a body of at most `max_bytes` bytes.
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, NetError>;
-    /// GET JSON with encoded query parameters (MusicBrainz release search).
+    /// GET JSON with encoded query parameters (MusicBrainz and iTunes search).
     fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, NetError>;
 }
 
@@ -323,6 +326,37 @@ fn search_release_ids(v: &serde_json::Value) -> Vec<String> {
     ids
 }
 
+/// A name reduced to what counts when comparing: lower-case letters and digits
+/// ("Wu Tang Clan" equals "Wu-Tang Clan").
+fn plain_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The artwork URL of the album in an iTunes search answer that has the disc's
+/// artist, title and number of tracks. The search is loose (tribute albums,
+/// deluxe editions, other artists), so nothing less is accepted.
+fn itunes_artwork(v: &serde_json::Value, meta: &DiscMeta) -> Option<String> {
+    let (artist, album) = (plain_name(&meta.artist), plain_name(&meta.album));
+    if artist.is_empty() || album.is_empty() {
+        return None;
+    }
+    let same = |r: &serde_json::Value, key: &str, want: &str| {
+        r[key].as_str().is_some_and(|s| plain_name(s) == want)
+    };
+    let hit = v["results"].as_array()?.iter().find(|r| {
+        same(r, "artistName", &artist)
+            && same(r, "collectionName", &album)
+            && r["trackCount"].as_u64() == Some(meta.tracks.len() as u64)
+    })?;
+    let url = hit["artworkUrl100"].as_str()?;
+    // The size is part of the file name; 600 px is the most we keep.
+    url.starts_with("https://")
+        .then(|| url.replace("/100x100bb.", &format!("/{MAX_SIDE}x{MAX_SIDE}bb.")))
+}
+
 /// The whole chain against cache root `root`, with `now` for the negative
 /// marker's age. Pure apart from `fetcher` and the files under `root`.
 pub fn fetch(
@@ -344,7 +378,7 @@ pub fn fetch(
     if let Some(p) = local_picture(root, disc_id) {
         return loaded(p);
     }
-    // 5 (checked early). A fresh marker means every source was asked already.
+    // 6 (checked early). A fresh marker means every source was asked already.
     if marker_is_fresh(root, disc_id, now) {
         return missing();
     }
@@ -421,7 +455,40 @@ pub fn fetch(
         }
     }
 
-    // 5. Nothing anywhere: remember it for 14 days.
+    // 5. Nothing in the archive: an iTunes album search.
+    if !meta.artist.trim().is_empty() && !meta.album.trim().is_empty() {
+        let term = format!("{} {}", meta.artist.trim(), meta.album.trim());
+        let found = fetcher.get_json(
+            ITUNES_SEARCH,
+            &[
+                ("term", &term),
+                ("media", "music"),
+                ("entity", "album"),
+                ("limit", "25"),
+            ],
+        );
+        let attempt = match found {
+            Ok(v) => match itunes_artwork(&v, meta) {
+                Some(url) => try_url(root, disc_id, fetcher, &url),
+                None => Attempt::Nothing,
+            },
+            // Apple answers 403 when asked too often.
+            Err(e @ NetError::Status(403)) => Attempt::Transient(e.to_string()),
+            Err(e) => classify(e),
+        };
+        match attempt {
+            Attempt::Got(p) => return loaded(p),
+            Attempt::Nothing => {}
+            Attempt::Transient(error) => {
+                return CoverEvent::Failed {
+                    disc_id: disc_id.clone(),
+                    error,
+                }
+            }
+        }
+    }
+
+    // 6. Nothing anywhere: remember it for 14 days.
     write_marker(root, disc_id, now);
     missing()
 }
@@ -477,6 +544,7 @@ mod tests {
     struct Fake {
         bytes: HashMap<String, Result<Vec<u8>, NetError>>,
         json: Option<Result<serde_json::Value, NetError>>,
+        itunes: Option<Result<serde_json::Value, NetError>>,
         log: RefCell<Vec<String>>,
     }
 
@@ -502,7 +570,12 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("&")
             ));
-            self.json.clone().unwrap_or(Err(NetError::Status(404)))
+            let answer = if url == ITUNES_SEARCH {
+                &self.itunes
+            } else {
+                &self.json
+            };
+            answer.clone().unwrap_or(Err(NetError::Status(404)))
         }
     }
 
@@ -660,7 +733,7 @@ mod tests {
         let f = Fake::default();
         let ev = fetch(&req(meta(&["r1"], None)), &root, &f, SystemTime::now());
         assert!(matches!(ev, CoverEvent::Missing { .. }));
-        assert!(f.log.borrow().iter().all(|l| l.starts_with(CAA_BASE)));
+        assert!(!f.log.borrow().iter().any(|l| l.starts_with(MB_BASE)));
     }
 
     #[test]
@@ -674,7 +747,8 @@ mod tests {
             CoverEvent::Missing { .. }
         ));
         assert!(marker_path(&root, "disc1").exists());
-        assert_eq!(f.log.borrow().len(), 2);
+        // The release, its group and the iTunes search.
+        assert_eq!(f.log.borrow().len(), 3);
         let g = Fake::default();
         assert!(matches!(
             fetch(&r, &root, &g, now),
@@ -780,7 +854,7 @@ mod tests {
             SystemTime::now(),
         );
         assert!(matches!(ev, CoverEvent::Missing { .. }));
-        assert_eq!(g.log.borrow().len(), 2);
+        assert_eq!(g.log.borrow().len(), 3);
         assert!(marker_path(&root, "disc1").exists());
     }
 
@@ -793,6 +867,89 @@ mod tests {
         let ev = fetch(&req(m), &root, &f, SystemTime::now());
         assert!(matches!(ev, CoverEvent::Failed { .. }));
         assert!(!marker_path(&root, "disc1").exists());
+    }
+
+    fn itunes_album(artist: &str, album: &str, tracks: u32, art: &str) -> serde_json::Value {
+        serde_json::json!({
+            "artistName": artist, "collectionName": album, "trackCount": tracks,
+            "artworkUrl100": format!("https://img.example/{art}.jpg/100x100bb.jpg"),
+        })
+    }
+
+    /// `meta()` with `n` tracks, as CTDB gives it (no IDs).
+    fn ctdb_meta(artist: &str, album: &str, n: usize) -> DiscMeta {
+        let track = crate::meta::TrackMeta {
+            title: "T".into(),
+            artist: None,
+        };
+        DiscMeta {
+            artist: artist.into(),
+            album: album.into(),
+            tracks: vec![track; n],
+            source: "ctdb".into(),
+            ..meta(&[], None)
+        }
+    }
+
+    #[test]
+    fn itunes_is_asked_last_and_only_the_same_album_counts() {
+        let root = temp_dir("itunes");
+        let mut f = Fake {
+            json: Some(Ok(
+                serde_json::json!({ "releases": [{ "id": "r1", "score": 100 }] }),
+            )),
+            itunes: Some(Ok(serde_json::json!({ "results": [
+                itunes_album("Studio Group", "Enter the Wu Tang", 12, "other-artist"),
+                itunes_album("Wu-Tang Clan", "Enter the Wu-Tang (Deluxe)", 12, "other-title"),
+                itunes_album("Wu-Tang Clan", "Enter the Wu-Tang", 9, "other-count"),
+                itunes_album("Wu-Tang Clan", "Enter the Wu-Tang", 12, "right"),
+            ]}))),
+            ..Default::default()
+        };
+        let art = "https://img.example/right.jpg/600x600bb.jpg";
+        f.bytes.insert(art.into(), Ok(png(10, 10, [4, 5, 6])));
+        let r = req(ctdb_meta("Wu Tang Clan", "Enter the Wu Tang", 12));
+        let ev = fetch(&r, &root, &f, SystemTime::now());
+        assert!(matches!(ev, CoverEvent::Loaded { .. }), "{ev:?}");
+        let log = f.log.borrow();
+        assert!(log[0].starts_with(MB_BASE));
+        assert_eq!(log[1], url("release", "r1"));
+        assert!(log[2].starts_with(ITUNES_SEARCH));
+        assert!(log[2].contains("term=Wu Tang Clan Enter the Wu Tang&"));
+        assert_eq!(log[3..], [art]);
+    }
+
+    #[test]
+    fn itunes_without_the_album_is_missing() {
+        let root = temp_dir("itunes-none");
+        // Seen for a real disc: right title and track count, wrong artist.
+        let f = Fake {
+            itunes: Some(Ok(serde_json::json!({ "results": [
+                itunes_album("Studio Sound Group", "A Tribute to U2", 15, "x"),
+            ]}))),
+            ..Default::default()
+        };
+        let r = req(ctdb_meta("U2", "A Tribute to U2", 15));
+        let ev = fetch(&r, &root, &f, SystemTime::now());
+        assert!(matches!(ev, CoverEvent::Missing { .. }));
+        assert!(marker_path(&root, "disc1").exists());
+        // Names without a letter or digit never match each other.
+        let v = serde_json::json!({ "results": [itunes_album("!!!", "???", 1, "x")] });
+        assert_eq!(itunes_artwork(&v, &ctdb_meta("***", "...", 1)), None);
+    }
+
+    #[test]
+    fn itunes_rate_limit_is_failed_without_marker() {
+        let root = temp_dir("itunes-403");
+        for code in [403, 429, 503] {
+            let f = Fake {
+                itunes: Some(Err(NetError::Status(code))),
+                ..Default::default()
+            };
+            let ev = fetch(&req(meta(&["r1"], None)), &root, &f, SystemTime::now());
+            assert!(matches!(ev, CoverEvent::Failed { .. }), "{code}");
+            assert!(!marker_path(&root, "disc1").exists());
+        }
     }
 
     #[test]
