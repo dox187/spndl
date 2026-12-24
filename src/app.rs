@@ -2096,7 +2096,6 @@ mod tests {
             }],
             lead_out_lba: 7500,
             disc_id: id.into(),
-            cddb_id: 1,
         }
     }
 
@@ -2550,7 +2549,6 @@ mod tests {
             tracks,
             lead_out_lba,
             disc_id: "test".into(),
-            cddb_id: 0,
         }
     }
 
@@ -2731,7 +2729,6 @@ mod tests {
             tracks: vec![t(1, 0, false), t(2, 15_000, false), t(3, 30_000, true)],
             lead_out_lba: 45_000,
             disc_id: id.into(),
-            cddb_id: 1,
         }
     }
 

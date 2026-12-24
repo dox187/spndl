@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::cache;
-use crate::cd::discid::cddb_disc_id;
 use crate::cd::{
     DataDisc, DataKind, DiscBackend, DiscInfo, DriveState, TrackInfo, LBA_OFFSET,
     SECTORS_PER_SECOND,
@@ -54,7 +53,7 @@ pub fn has_real_disc() -> bool {
 
 /// Build the demo disc for a MusicBrainz disc ID: fetch the TOC from MusicBrainz,
 /// then take the disc metadata through the normal lookup rules (cache, the same
-/// MusicBrainz answer, gnudb).
+/// MusicBrainz answer, CTDB).
 /// If only the metadata lookup fails, placeholder titles are used so the demo
 /// disc still plays.
 pub fn fetch_real_disc(disc_id: &str) -> Result<RealDemoDisc> {
@@ -150,9 +149,7 @@ pub fn disc_from_musicbrainz_toc(v: &serde_json::Value, disc_id: &str) -> Result
         })
         .collect();
     let lead_out_lba = lead_out - LBA_OFFSET;
-    let starts: Vec<u32> = tracks.iter().map(|t| t.start_lba).collect();
     Ok(DiscInfo {
-        cddb_id: cddb_disc_id(&starts, lead_out_lba),
         tracks,
         lead_out_lba,
         disc_id: disc_id.into(),
@@ -179,7 +176,6 @@ pub fn disc_info() -> DiscInfo {
         tracks,
         lead_out_lba: lba,
         disc_id: DEMO_DISC_ID.into(),
-        cddb_id: 0,
     }
 }
 
@@ -649,7 +645,6 @@ mod tests {
         // The disc length matches the MusicBrainz sectors minus the lead-in.
         assert_eq!(d.total_secs(), 74_850 / 75);
         assert_eq!(d.tracks[0].duration_secs(), 240);
-        assert_ne!(d.cddb_id, 0);
     }
 
     #[test]

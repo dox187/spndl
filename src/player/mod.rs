@@ -1276,7 +1276,6 @@ mod tests {
             lead_out_lba: tracks.last().map_or(0, |t| t.start_lba + t.sectors),
             tracks,
             disc_id: "test".into(),
-            cddb_id: 0,
         }
     }
 

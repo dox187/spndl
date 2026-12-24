@@ -25,6 +25,7 @@ zbus = "5"
 unicode-width = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
+roxmltree = "0.21.3"
 
 [profile.release]
 lto = true

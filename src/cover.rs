@@ -3,8 +3,8 @@
 //! Order: a local file in the cache (the user's own picture always wins), the
 //! Cover Art Archive front image of every entry of `DiscMeta::cover_releases`
 //! in order, the release group's front image, and for discs without IDs
-//! (gnudb source) a MusicBrainz release search. No picture at all leaves a
-//! negative marker that expires after 14 days.
+//! (freedb data from CTDB) a MusicBrainz release search. No picture at all
+//! leaves a negative marker that expires after 14 days.
 //!
 //! The thread decodes and downscales, so the interface receives a ready
 //! [`Picture`]. Nothing here runs unless the caller asks: the app does not
@@ -383,7 +383,7 @@ pub fn fetch(
         }
     }
 
-    // 4. A disc without IDs (gnudb): search MusicBrainz by artist and album.
+    // 4. A disc without IDs (freedb data): search MusicBrainz by artist and album.
     if !has_ids && !meta.artist.trim().is_empty() && !meta.album.trim().is_empty() {
         let query = format!(
             "artist:{} AND release:{}",
@@ -630,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn gnudb_disc_searches_musicbrainz_best_score_first() {
+    fn ctdb_disc_searches_musicbrainz_best_score_first() {
         let root = temp_dir("search");
         let mut f = with_json(Ok(serde_json::json!({ "releases": [
             { "id": "low", "score": 40 },
@@ -640,7 +640,7 @@ mod tests {
         f.bytes
             .insert(url("release", "mid"), Ok(png(10, 10, [1, 1, 1])));
         let mut m = meta(&[], None);
-        m.source = "gnudb".into();
+        m.source = "ctdb".into();
         m.artist = "The \"Band\"".into();
         let ev = fetch(&req(m), &root, &f, SystemTime::now());
         assert!(matches!(ev, CoverEvent::Loaded { .. }));
@@ -789,7 +789,7 @@ mod tests {
         let root = temp_dir("searchfail");
         let f = with_json(Err(NetError::Transport("dns".into())));
         let mut m = meta(&[], None);
-        m.source = "gnudb".into();
+        m.source = "ctdb".into();
         let ev = fetch(&req(m), &root, &f, SystemTime::now());
         assert!(matches!(ev, CoverEvent::Failed { .. }));
         assert!(!marker_path(&root, "disc1").exists());

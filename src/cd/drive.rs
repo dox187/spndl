@@ -283,12 +283,10 @@ fn read_toc(fd: libc::c_int) -> Result<DiscInfo> {
 
     let lbas: Vec<u32> = tracks.iter().map(|t| t.start_lba).collect();
     let disc_id = discid::musicbrainz_disc_id(hdr.trk0, hdr.trk1, lead_out_lba, &lbas);
-    let cddb_id = discid::cddb_disc_id(&lbas, lead_out_lba);
 
     Ok(DiscInfo {
         tracks,
         lead_out_lba,
         disc_id,
-        cddb_id,
     })
 }

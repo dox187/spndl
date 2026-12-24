@@ -146,7 +146,9 @@ gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900"]  # optional, low to high
 spndl needs no account and sends nothing personal. It uses:
 
 - **MusicBrainz** to identify the disc and get the album, artist and track
-  titles, with **gnudb** as a fallback. This happens whenever a disc is read.
+  titles, with the **CUETools database** (CTDB, which includes freedb and
+  Discogs data) as a fallback. This happens whenever a disc is read; only the
+  disc's track positions are sent.
 - **LRCLIB** for lyrics, only while lyrics are shown. `lyrics = "off"` stops it.
 - **Cover Art Archive** for the cover. `cover = "off"` stops it.
 
