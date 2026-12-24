@@ -141,6 +141,7 @@ pub struct App {
     cover_rx: Receiver<CoverEvent>,
     /// Cover requests of the current disc still running.
     cover_pending: usize,
+    cover_retry: CoverRetry,
     /// Cached text rendering (quarter block/half block/braille/ASCII) of the
     /// cover box.
     pub cover_cache: RenderCache,
@@ -242,6 +243,7 @@ impl App {
             cover_tx,
             cover_rx,
             cover_pending: 0,
+            cover_retry: CoverRetry::default(),
             cover_cache: RenderCache::default(),
             kitty: Kitty::new(),
             cover_square: None,
@@ -297,6 +299,7 @@ impl App {
                 last_poll = Instant::now();
             }
             self.tick_meta();
+            self.tick_cover();
             self.follow_player(false);
             self.drain_events();
             self.sync_lyrics();
@@ -577,6 +580,7 @@ impl App {
     /// late.
     fn on_meta_applied(&mut self) {
         self.sync_lyrics();
+        self.cover_retry = CoverRetry::default();
         self.request_cover();
     }
 
@@ -788,6 +792,13 @@ impl App {
         }
     }
 
+    /// Run a failed cover lookup again once its back-off has elapsed.
+    fn tick_cover(&mut self) {
+        if self.cover_retry.take_due(Instant::now()) {
+            self.request_cover();
+        }
+    }
+
     /// The `m` key: look the metadata up again, skipping the cache.
     fn manual_lookup(&mut self) {
         if self.demo {
@@ -874,14 +885,16 @@ impl App {
             if self.disc.as_ref().map(|d| d.disc_id.as_str()) != Some(ev.disc_id()) {
                 continue;
             }
-            let msg = cover_transition(
+            let failure = cover_transition(
                 &mut self.cover,
                 &mut self.cover_pending,
                 self.cover_view.is_on(),
                 ev,
             );
-            if let Some(msg) = msg {
-                self.set_status(msg);
+            if let Some(msg) = failure {
+                if let Some(msg) = self.cover_retry.failed(msg, Instant::now()) {
+                    self.set_status(msg);
+                }
             }
         }
         while let Some(cmd) = self.mpris_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -1417,6 +1430,7 @@ impl App {
         }
         self.cover = CoverState::Loading;
         self.cover_pending += 1;
+        self.cover_retry.due = None;
         cover::spawn_fetch(
             CoverRequest {
                 disc_id: disc.disc_id.clone(),
@@ -1430,6 +1444,7 @@ impl App {
     fn reset_cover(&mut self) {
         self.cover = CoverState::Idle;
         self.cover_pending = 0;
+        self.cover_retry = CoverRetry::default();
         self.cover_cache.clear();
         self.spin_cache.clear();
         self.kitty_clear();
@@ -1482,6 +1497,7 @@ impl App {
             }
             CoverView::Off => {
                 self.cover = CoverState::Idle;
+                self.cover_retry = CoverRetry::default();
                 self.spin_cache.clear();
                 self.kitty_clear();
                 self.kitty_disc_clear();
@@ -1888,6 +1904,41 @@ enum MetaInput<'a> {
     Failed(&'a LookupError),
 }
 
+/// Failed cover lookups in a row after which only `m`, `c` or a new disc asks
+/// again. Unlike the metadata a cover is not worth asking for all evening.
+const COVER_TRIES: u32 = 5;
+
+/// Automatic retry of a failed cover lookup, spaced like the metadata's.
+#[derive(Debug, Default)]
+struct CoverRetry {
+    /// Failed tries since the last success / new metadata / new disc.
+    attempt: u32,
+    due: Option<Instant>,
+}
+
+impl CoverRetry {
+    /// Schedule the next try after a failure. Returns the status text: only
+    /// the first failure and giving up are worth a message.
+    fn failed(&mut self, msg: String, now: Instant) -> Option<String> {
+        self.attempt += 1;
+        if self.attempt >= COVER_TRIES {
+            self.due = None;
+            return Some(msg);
+        }
+        self.due = Some(now + meta::retry_delay(self.attempt));
+        (self.attempt == 1).then(|| format!("{msg}, retrying"))
+    }
+
+    /// Whether the scheduled try is due; it is then no longer scheduled.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.due.is_some_and(|at| now >= at);
+        if due {
+            self.due = None;
+        }
+        due
+    }
+}
+
 /// C7: apply a cover answer for the current disc. `pending` counts the
 /// requests still running; a Missing or Failed answer only shows once none
 /// is left (a request made before the metadata arrived answers Missing, the
@@ -2096,7 +2147,6 @@ mod tests {
             }],
             lead_out_lba: 7500,
             disc_id: id.into(),
-            cddb_id: 1,
         }
     }
 
@@ -2402,6 +2452,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_cover_is_retried_a_few_times() {
+        let t0 = Instant::now();
+        let mut r = CoverRetry::default();
+        assert!(!r.take_due(t0));
+        assert_eq!(
+            r.failed("cover: HTTP 503".into(), t0).as_deref(),
+            Some("cover: HTTP 503, retrying")
+        );
+        assert!(!r.take_due(t0 + Duration::from_secs(2)));
+        assert!(r.take_due(t0 + Duration::from_secs(3)));
+        // Taken once, not again until the next failure.
+        assert!(!r.take_due(t0 + Duration::from_secs(100)));
+        for _ in 2..COVER_TRIES {
+            assert_eq!(r.failed("x".into(), t0), None);
+            assert!(r.due.is_some());
+        }
+        assert_eq!(r.failed("cover: x".into(), t0).as_deref(), Some("cover: x"));
+        assert!(!r.take_due(t0 + Duration::from_secs(1000)));
+    }
+
+    #[test]
     fn cover_answer_sets_the_state() {
         let mut st = CoverState::Loading;
         let mut n = 1;
@@ -2550,7 +2621,6 @@ mod tests {
             tracks,
             lead_out_lba,
             disc_id: "test".into(),
-            cddb_id: 0,
         }
     }
 
@@ -2731,7 +2801,6 @@ mod tests {
             tracks: vec![t(1, 0, false), t(2, 15_000, false), t(3, 30_000, true)],
             lead_out_lba: 45_000,
             disc_id: id.into(),
-            cddb_id: 1,
         }
     }
 

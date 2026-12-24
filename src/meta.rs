@@ -1,4 +1,4 @@
-//! Disc metadata: MusicBrainz first, gnudb (CDDB) as fallback, JSON cache in
+//! Disc metadata: MusicBrainz first, CTDB as fallback, JSON cache in
 //! ~/.cache/spndl/ keyed by disc ID. Lookups run on their own thread so the UI
 //! never blocks on the network.
 
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::cd::{DiscInfo, LBA_OFFSET};
+use crate::cd::DiscInfo;
 use crate::net::{self, NetError};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,7 +25,8 @@ pub struct DiscMeta {
     pub album: String,
     pub year: Option<String>,
     pub tracks: Vec<TrackMeta>,
-    /// Where this came from: "musicbrainz", "gnudb", "demo".
+    /// Where this came from: "musicbrainz", "ctdb", "demo" (or
+    /// "gnudb" in cache files written by older versions).
     pub source: String,
     /// MusicBrainz release the metadata was taken from. Missing in cache files
     /// written by older versions.
@@ -122,7 +123,7 @@ fn cache_path(disc_id: &str) -> Option<PathBuf> {
     crate::cache::disc_meta_path(disc_id)
 }
 
-/// Cache first (unless `skip_cache`), then MusicBrainz, then gnudb.
+/// Cache first (unless `skip_cache`), then MusicBrainz, then ctdb.
 ///
 /// `NotFound` is returned only when both services positively answered "no
 /// match"; any transport-level failure on either side yields `Transport`.
@@ -132,13 +133,13 @@ pub fn lookup(disc: &DiscInfo, skip_cache: bool) -> Result<DiscMeta, LookupError
         cache.as_deref(),
         skip_cache,
         || musicbrainz(disc),
-        || gnudb(disc),
+        || ctdb(disc),
     )
 }
 
 /// Like `lookup`, but with a MusicBrainz disc-ID response that was already
 /// fetched (`--demo --disc-id` fetches it for the TOC), so MusicBrainz is not
-/// asked a second time. Cache, migration and gnudb fallback rules are the same.
+/// asked a second time. Cache, migration and ctdb fallback rules are the same.
 pub fn lookup_prefetched(
     disc: &DiscInfo,
     mb_json: &serde_json::Value,
@@ -148,7 +149,7 @@ pub fn lookup_prefetched(
         cache.as_deref(),
         false,
         || parse_musicbrainz(mb_json, disc),
-        || gnudb(disc),
+        || ctdb(disc),
     )
 }
 
@@ -158,7 +159,7 @@ fn lookup_with(
     cache: Option<&Path>,
     skip_cache: bool,
     mb: impl FnOnce() -> Result<DiscMeta, LookupError>,
-    gnudb: impl FnOnce() -> Result<DiscMeta, LookupError>,
+    ctdb: impl FnOnce() -> Result<DiscMeta, LookupError>,
 ) -> Result<DiscMeta, LookupError> {
     let mut stale = None;
     if !skip_cache {
@@ -173,7 +174,7 @@ fn lookup_with(
         }
     }
     if let Some(old) = stale {
-        // Migration path (never falls through to gnudb): a fresh MusicBrainz
+        // Migration path (never falls through to ctdb): a fresh MusicBrainz
         // answer replaces the entry; "not found" or a transport failure keeps
         // the old entry valid.
         return match mb() {
@@ -186,34 +187,34 @@ fn lookup_with(
             Err(_) => Ok(old),
         };
     }
-    let (result, cacheable) = combine(mb(), gnudb);
+    let (result, cacheable) = combine(mb(), ctdb);
     if let (Ok(meta), true, Some(p)) = (&result, cacheable, cache) {
         write_cache(p, meta);
     }
     result
 }
 
-/// Combine the MusicBrainz result with the gnudb fallback. Returns the final
+/// Combine the MusicBrainz result with the ctdb fallback. Returns the final
 /// result and whether it may be written to the cache:
 /// - a MusicBrainz result is always cached;
-/// - a gnudb result after MusicBrainz said "not found" is cached;
-/// - a gnudb result after a MusicBrainz *transport* failure is not cached, so
+/// - a ctdb result after MusicBrainz said "not found" is cached;
+/// - a ctdb result after a MusicBrainz *transport* failure is not cached, so
 ///   MusicBrainz is asked again the next time the disc is inserted (F10).
 fn combine(
     mb: Result<DiscMeta, LookupError>,
-    gnudb: impl FnOnce() -> Result<DiscMeta, LookupError>,
+    ctdb: impl FnOnce() -> Result<DiscMeta, LookupError>,
 ) -> (Result<DiscMeta, LookupError>, bool) {
     let mb_err = match mb {
         Ok(m) => return (Ok(m), true),
         Err(e) => e,
     };
-    match gnudb() {
+    match ctdb() {
         Ok(m) => {
             let cacheable = matches!(mb_err, LookupError::NotFound(_));
             (Ok(m), cacheable)
         }
         Err(gn_err) => {
-            let msg = format!("musicbrainz: {mb_err}; gnudb: {gn_err}");
+            let msg = format!("musicbrainz: {mb_err}; ctdb: {gn_err}");
             let both_not_found = matches!(
                 (&mb_err, &gn_err),
                 (LookupError::NotFound(_), LookupError::NotFound(_))
@@ -384,112 +385,123 @@ fn parse_musicbrainz(v: &serde_json::Value, disc: &DiscInfo) -> Result<DiscMeta,
 }
 
 // ---------------------------------------------------------------------------
-// gnudb (classic CDDB protocol over HTTP)
+// CTDB (CUETools database)
 // ---------------------------------------------------------------------------
 
-fn gnudb(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
-    const BASE: &str = "http://gnudb.gnudb.org/~cddb/cddb.cgi";
-    const HELLO: &str = "hello=spndl+localhost+spndl+0.1&proto=6";
+/// Answers a TOC with metadata from its copies of freedb, Discogs and
+/// MusicBrainz, as XML. Needs no key, account or contact address; HTTP 404
+/// means the disc is unknown.
+const CTDB_URL: &str = "https://db.cue.tools/lookup2.php";
+/// Fewest audio tracks for which an entry with merely similar track lengths is
+/// believed. Such entries carry a `relevance`, exact matches do not. The number
+/// itself says little: invented 1- and 2-track discs get wrong albums at 100,
+/// a real 10-track disc got the right one at 15. Tried with random track
+/// lengths, 4 tracks still matched wrong albums, 5 or more did not.
+const CTDB_MIN_SIMILAR_TRACKS: usize = 7;
 
-    let n = disc.tracks.len();
-    let offsets: Vec<String> = disc
-        .tracks
-        .iter()
-        .map(|t| (t.start_lba + LBA_OFFSET).to_string())
+fn ctdb(disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
+    let toc = ctdb_toc(disc);
+    let body = net::get_text(
+        CTDB_URL,
+        &[
+            ("version", "3"),
+            ("ctdb", "0"),
+            ("fuzzy", "0"),
+            ("metadata", "default"),
+            ("toc", &toc),
+        ],
+    )
+    .map_err(|e| classify_http("ctdb", e))?;
+    parse_ctdb(&body, disc)
+}
+
+/// The TOC as CTDB wants it: the start of every track, data tracks with a
+/// leading `-`, then the lead-out, joined with `:`.
+fn ctdb_toc(disc: &DiscInfo) -> String {
+    let mut toc = String::new();
+    for t in &disc.tracks {
+        let sign = if t.is_data { "-" } else { "" };
+        toc.push_str(&format!("{sign}{}:", t.start_lba));
+    }
+    toc + &disc.lead_out_lba.to_string()
+}
+
+/// Turn a CTDB answer into `DiscMeta`: an exact match if there is one, else the
+/// most similar entry on a disc with enough tracks to tell. Entries without a
+/// title for every track are passed over.
+fn parse_ctdb(body: &str, disc: &DiscInfo) -> Result<DiscMeta, LookupError> {
+    let bad = |what: String| LookupError::Transport(format!("ctdb: bad response: {what}"));
+    let doc = roxmltree::Document::parse(body).map_err(|e| bad(e.to_string()))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "ctdb" {
+        return Err(bad(format!("<{}>", root.tag_name().name())));
+    }
+    let n_audio = disc.tracks.iter().filter(|t| !t.is_data).count();
+    let mut entries: Vec<(u32, DiscMeta)> = root
+        .children()
+        .filter(|n| n.tag_name().name() == "metadata")
+        .filter_map(|n| {
+            let rank = match n.attribute("relevance") {
+                None => u32::MAX,
+                Some(_) if n_audio < CTDB_MIN_SIMILAR_TRACKS => return None,
+                Some(r) => r.parse().unwrap_or(0),
+            };
+            Some((rank, ctdb_entry(n, disc)?))
+        })
         .collect();
-    let total_secs = (disc.lead_out_lba + LBA_OFFSET) / 75;
-
-    let query_url = format!(
-        "{BASE}?cmd=cddb+query+{:08x}+{}+{}+{}&{HELLO}",
-        disc.cddb_id,
-        n,
-        offsets.join("+"),
-        total_secs
-    );
-    let body = http_text(&query_url)?;
-    let (genre, id) = parse_gnudb_query(&body)?;
-
-    let read_url = format!("{BASE}?cmd=cddb+read+{genre}+{id}&{HELLO}");
-    let body = http_text(&read_url)?;
-    parse_gnudb_read(&body)
+    // Stable: among equals the server's order stays.
+    entries.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    match entries.into_iter().next() {
+        Some((_, meta)) => Ok(meta),
+        None => Err(LookupError::NotFound("ctdb: no match".into())),
+    }
 }
 
-fn http_text(url: &str) -> Result<String, LookupError> {
-    net::get_text(url, &[]).map_err(|e| classify_http("gnudb", e))
-}
-
-/// Parse the answer to `cddb query`: the (genre, id) of the first match.
-/// Codes 202 and 404 mean "no match"; anything unexpected is a transport-level
-/// problem (the service did not give a usable answer).
-fn parse_gnudb_query(body: &str) -> Result<(String, String), LookupError> {
-    let bad = |what: &str| LookupError::Transport(format!("gnudb: {what}"));
-    let mut lines = body.lines();
-    let first = lines.next().ok_or_else(|| bad("empty response"))?;
-    let code = first.split_whitespace().next().unwrap_or("");
-    let entry = |line: &str| {
-        let mut w = line.split_whitespace();
-        Some((w.next()?.to_string(), w.next()?.to_string()))
+/// One `<metadata>` entry; `None` if its track list does not fit the disc.
+fn ctdb_entry(entry: roxmltree::Node, disc: &DiscInfo) -> Option<DiscMeta> {
+    let attr = |n: roxmltree::Node, name: &str| {
+        n.attribute(name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
     };
-    match code {
-        "200" => entry(&first[code.len()..]).ok_or_else(|| bad("malformed 200 answer")),
-        "210" | "211" => lines
-            .next()
-            .and_then(entry)
-            .ok_or_else(|| bad("multi-match without entries")),
-        "202" | "404" => Err(LookupError::NotFound(format!("gnudb: no match ({first})"))),
-        _ => Err(bad(&format!("unexpected answer ({first})"))),
-    }
-}
-
-/// Parse the body of `cddb read` into `DiscMeta`.
-fn parse_gnudb_read(body: &str) -> Result<DiscMeta, LookupError> {
-    let mut dtitle = String::new();
-    let mut year = None;
-    let mut titles: Vec<(u32, String)> = Vec::new();
-    for line in body.lines() {
-        if let Some(v) = line.strip_prefix("DTITLE=") {
-            dtitle.push_str(v.trim_end());
-        } else if let Some(v) = line.strip_prefix("DYEAR=") {
-            let v = v.trim();
-            if !v.is_empty() {
-                year = Some(v.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("TTITLE") {
-            if let Some((num, v)) = rest.split_once('=') {
-                if let Ok(i) = num.parse::<u32>() {
-                    match titles.iter_mut().find(|(n, _)| *n == i) {
-                        Some((_, t)) => t.push_str(v.trim_end()),
-                        None => titles.push((i, v.trim_end().to_string())),
-                    }
-                }
-            }
-        }
-    }
-    if titles.is_empty() {
-        return Err(LookupError::Transport(
-            "gnudb: read returned no titles".into(),
-        ));
-    }
-    titles.sort_by_key(|(n, _)| *n);
-
-    let (artist, album) = match dtitle.split_once(" / ") {
-        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
-        None => ("Unknown Artist".into(), dtitle.trim().to_string()),
+    let named = |name: &'static str| {
+        entry
+            .children()
+            .filter(move |n| n.tag_name().name() == name)
     };
 
-    Ok(DiscMeta {
+    let artist = attr(entry, "artist").unwrap_or_else(|| "Unknown Artist".into());
+    let mut tracks: Vec<TrackMeta> = named("track")
+        .map(|t| TrackMeta {
+            title: attr(t, "name").unwrap_or_else(|| "Unknown".into()),
+            artist: attr(t, "artist").filter(|a| *a != artist),
+        })
+        .collect();
+    // freedb entries name data tracks too; `DiscMeta` lists audio tracks only.
+    if tracks.len() == disc.tracks.len() {
+        let mut on_disc = disc.tracks.iter();
+        tracks.retain(|_| on_disc.next().is_some_and(|t| !t.is_data));
+    }
+    let n_audio = disc.tracks.iter().filter(|t| !t.is_data).count();
+    if tracks.is_empty() || tracks.len() != n_audio {
+        return None;
+    }
+
+    // Name the release only if it has a cover: without IDs the cover is
+    // searched by artist and album instead.
+    let release_id = attr(entry, "id").filter(|_| {
+        entry.attribute("source") == Some("musicbrainz") && named("coverart").next().is_some()
+    });
+    Some(DiscMeta {
         artist,
-        album,
-        year,
-        tracks: titles
-            .into_iter()
-            .map(|(_, title)| TrackMeta {
-                title,
-                artist: None,
-            })
-            .collect(),
-        source: "gnudb".into(),
-        ..Default::default()
+        album: attr(entry, "album").unwrap_or_else(|| "Audio CD".into()),
+        year: attr(entry, "year"),
+        tracks,
+        source: "ctdb".into(),
+        cover_releases: release_id.iter().cloned().collect(),
+        release_id,
+        release_group_id: None,
     })
 }
 
@@ -550,7 +562,6 @@ mod tests {
             }],
             lead_out_lba: 15000,
             disc_id: "test-disc-id".into(),
-            cddb_id: 0x1234_5678,
         }
     }
 
@@ -661,7 +672,7 @@ mod tests {
         let p = tmp.0.join("disc.json");
         write_cache(&p, &meta("musicbrainz"));
 
-        // Fresh answer overwrites the entry; gnudb is never asked.
+        // Fresh answer overwrites the entry; ctdb is never asked.
         let fresh = DiscMeta {
             release_id: Some("rel-x".into()),
             ..meta("musicbrainz")
@@ -670,7 +681,7 @@ mod tests {
             Some(&p),
             false,
             || Ok(fresh),
-            || panic!("gnudb must not be asked"),
+            || panic!("ctdb must not be asked"),
         )
         .unwrap();
         assert_eq!(m.release_id.as_deref(), Some("rel-x"));
@@ -681,7 +692,7 @@ mod tests {
             Some(&p),
             false,
             || panic!("musicbrainz must not be asked"),
-            || panic!("gnudb must not be asked"),
+            || panic!("ctdb must not be asked"),
         )
         .unwrap();
     }
@@ -696,66 +707,150 @@ mod tests {
                 Some(&p),
                 false,
                 || Err(err),
-                || panic!("gnudb must not be asked"),
+                || panic!("ctdb must not be asked"),
             )
             .unwrap();
             assert_eq!(m.source, "musicbrainz");
             assert_eq!(read_cache(&p).unwrap().release_id, None);
         }
         // Other sources are never migrated.
-        write_cache(&p, &meta("gnudb"));
+        write_cache(&p, &meta("ctdb"));
         lookup_with(
             Some(&p),
             false,
             || panic!("musicbrainz must not be asked"),
-            || panic!("gnudb must not be asked"),
+            || panic!("ctdb must not be asked"),
         )
         .unwrap();
     }
 
+    /// The disc of the answer below: 2 audio tracks, then a data track.
+    fn ctdb_disc() -> DiscInfo {
+        use crate::cd::TrackInfo;
+        let track = |number, start_lba, sectors, is_data| TrackInfo {
+            number,
+            start_lba,
+            sectors,
+            is_data,
+        };
+        DiscInfo {
+            tracks: vec![
+                track(1, 0, 13297, false),
+                track(2, 13297, 4565, false),
+                track(3, 29262, 19170, true),
+            ],
+            lead_out_lba: 48432,
+            disc_id: "test-disc-id".into(),
+        }
+    }
+
+    /// Shaped like a real answer (db.cue.tools, 2026-12-24).
+    fn ctdb_answer(entries: &str) -> String {
+        format!(
+            "<ctdb xmlns=\"http://db.cuetools.net/ns/mmd-1.0#\" \
+             xmlns:ext=\"http://db.cuetools.net/ns/ext-1.0#\">\n <entry />\n{entries}</ctdb>\n"
+        )
+    }
+
+    const CTDB_TWO: &str = "<track name=\"Desire\" />\
+        <track artist=\"Guest\" name=\"I Still Haven&apos;t Found\" />";
+
     #[test]
-    fn gnudb_query_classification() {
-        assert_eq!(
-            parse_gnudb_query("200 rock abcd1234 Band / Album\n").unwrap(),
-            ("rock".to_string(), "abcd1234".to_string())
-        );
-        assert_eq!(
-            parse_gnudb_query("210 Found exact matches\nrock abcd1234 Band / Album\n.\n").unwrap(),
-            ("rock".to_string(), "abcd1234".to_string())
-        );
-        assert!(matches!(
-            parse_gnudb_query("202 No match found"),
-            Err(LookupError::NotFound(_))
-        ));
-        assert!(matches!(
-            parse_gnudb_query("404 Database entry not found"),
-            Err(LookupError::NotFound(_))
-        ));
-        assert!(matches!(
-            parse_gnudb_query("503 server error"),
-            Err(LookupError::Transport(_))
-        ));
-        assert!(matches!(
-            parse_gnudb_query(""),
-            Err(LookupError::Transport(_))
-        ));
-        assert!(matches!(
-            parse_gnudb_query("210 matches\n"),
-            Err(LookupError::Transport(_))
-        ));
+    fn ctdb_toc_marks_data_tracks() {
+        assert_eq!(ctdb_toc(&ctdb_disc()), "0:13297:-29262:48432");
+        assert_eq!(ctdb_toc(&disc()), "0:15000");
     }
 
     #[test]
-    fn gnudb_read_without_titles_is_transport() {
-        assert!(matches!(
-            parse_gnudb_read("DTITLE=Band / Album\n"),
-            Err(LookupError::Transport(_))
-        ));
-        let m = parse_gnudb_read("DTITLE=Band / Album\nDYEAR=2001\nTTITLE0=One\nTTITLE1=Two\n")
-            .unwrap();
-        assert_eq!(m.artist, "Band");
+    fn ctdb_freedb_entry_is_parsed() {
+        // freedb names the data track as well; it is left out.
+        let m = parse_ctdb(
+            &ctdb_answer(&format!(
+                "<metadata album=\"A Tribute\" artist=\"Band\" genre=\"Rock\" \
+                 id=\"rock/e10fbf0f\" source=\"freedb\" year=\"1999\">{CTDB_TWO}\
+                 <track name=\"data\" /></metadata>"
+            )),
+            &ctdb_disc(),
+        )
+        .unwrap();
+        assert_eq!((m.artist.as_str(), m.album.as_str()), ("Band", "A Tribute"));
+        assert_eq!(m.year.as_deref(), Some("1999"));
+        assert_eq!(m.source, "ctdb");
         assert_eq!(m.tracks.len(), 2);
-        assert_eq!(m.source, "gnudb");
+        assert_eq!(m.tracks[0].artist, None);
+        assert_eq!(m.tracks[1].title, "I Still Haven't Found");
+        assert_eq!(m.tracks[1].artist.as_deref(), Some("Guest"));
+        // A freedb ID is not a MusicBrainz release.
+        assert_eq!(m.release_id, None);
+        assert!(m.cover_releases.is_empty());
+    }
+
+    #[test]
+    fn ctdb_musicbrainz_entry_names_the_cover_release() {
+        let entry = |cover: &str| {
+            ctdb_answer(&format!(
+                "<metadata album=\"A\" artist=\"B\" id=\"rel-1\" source=\"musicbrainz\" \
+                 year=\"\">{CTDB_TWO}{cover}</metadata>"
+            ))
+        };
+        let with = parse_ctdb(&entry("<coverart primary=\"1\" uri=\"x\" />"), &ctdb_disc());
+        let with = with.unwrap();
+        assert_eq!(with.release_id.as_deref(), Some("rel-1"));
+        assert_eq!(with.cover_releases, ["rel-1"]);
+        assert_eq!(with.year, None);
+        let without = parse_ctdb(&entry(""), &ctdb_disc()).unwrap();
+        assert_eq!(without.release_id, None);
+    }
+
+    /// `<metadata>` with `n` tracks; no `relevance` means an exact match.
+    fn ctdb_xml(album: &str, relevance: Option<u32>, n: usize) -> String {
+        let rel = relevance.map_or(String::new(), |r| format!("relevance=\"{r}\""));
+        let tracks = "<track name=\"T\" />".repeat(n);
+        format!("<metadata album=\"{album}\" artist=\"B\" {rel}>{tracks}</metadata>")
+    }
+
+    fn audio_disc(n: usize) -> DiscInfo {
+        let first = disc().tracks.remove(0);
+        DiscInfo {
+            tracks: vec![first; n],
+            ..disc()
+        }
+    }
+
+    #[test]
+    fn ctdb_prefers_exact_then_most_similar() {
+        let n = CTDB_MIN_SIMILAR_TRACKS;
+        let get = |e: &[String]| parse_ctdb(&ctdb_answer(&e.concat()), &audio_disc(n));
+        let low = ctdb_xml("Low", Some(15), n);
+        let high = ctdb_xml("High", Some(60), n);
+        let exact = ctdb_xml("Exact", None, n);
+        let short = ctdb_xml("Short", None, n - 1);
+        let album = |e: &[String]| get(e).unwrap().album;
+        assert_eq!(album(&[low.clone(), high.clone(), exact]), "Exact");
+        assert_eq!(album(&[low.clone(), high, short.clone()]), "High");
+        assert_eq!(album(&[low]), "Low");
+        for none in [vec![], vec![short]] {
+            assert!(matches!(get(&none), Err(LookupError::NotFound(_))));
+        }
+    }
+
+    #[test]
+    fn ctdb_similar_entries_need_enough_tracks() {
+        let n = CTDB_MIN_SIMILAR_TRACKS - 1;
+        let get = |rel| parse_ctdb(&ctdb_answer(&ctdb_xml("A", rel, n)), &audio_disc(n));
+        // Even 100 is only similar on a short disc.
+        assert!(matches!(get(Some(100)), Err(LookupError::NotFound(_))));
+        assert_eq!(get(None).unwrap().album, "A");
+    }
+
+    #[test]
+    fn ctdb_malformed_body_is_transport() {
+        for body in ["", "Not Found", "<html></html>", "<ctdb><metadata>"] {
+            assert!(
+                matches!(parse_ctdb(body, &disc()), Err(LookupError::Transport(_))),
+                "{body:?}"
+            );
+        }
     }
 
     #[test]
@@ -767,7 +862,7 @@ mod tests {
         let gn_transport = combine(Err(nf("a")), || Err(tr("b"))).0;
         match gn_transport {
             Err(LookupError::Transport(m)) => {
-                assert_eq!(m, "musicbrainz: a; gnudb: b");
+                assert_eq!(m, "musicbrainz: a; ctdb: b");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -775,24 +870,24 @@ mod tests {
 
     #[test]
     fn cache_rule() {
-        // MusicBrainz success: cached, gnudb never asked.
+        // MusicBrainz success: cached, ctdb never asked.
         let asked = Cell::new(false);
         let (r, cache) = combine(Ok(meta("musicbrainz")), || {
             asked.set(true);
-            Ok(meta("gnudb"))
+            Ok(meta("ctdb"))
         });
         assert_eq!(r.unwrap().source, "musicbrainz");
         assert!(cache);
         assert!(!asked.get());
 
-        // MusicBrainz said "not found", gnudb answered: cached.
-        let (r, cache) = combine(Err(nf("x")), || Ok(meta("gnudb")));
-        assert_eq!(r.unwrap().source, "gnudb");
+        // MusicBrainz said "not found", ctdb answered: cached.
+        let (r, cache) = combine(Err(nf("x")), || Ok(meta("ctdb")));
+        assert_eq!(r.unwrap().source, "ctdb");
         assert!(cache);
 
-        // MusicBrainz transport failure, gnudb answered: shown, not cached.
-        let (r, cache) = combine(Err(tr("x")), || Ok(meta("gnudb")));
-        assert_eq!(r.unwrap().source, "gnudb");
+        // MusicBrainz transport failure, ctdb answered: shown, not cached.
+        let (r, cache) = combine(Err(tr("x")), || Ok(meta("ctdb")));
+        assert_eq!(r.unwrap().source, "ctdb");
         assert!(!cache);
     }
 
@@ -805,12 +900,12 @@ mod tests {
         assert_eq!(read_cache(&p).unwrap().source, "musicbrainz");
 
         let p = tmp.0.join("nf.json");
-        lookup_with(Some(&p), false, || Err(nf("x")), || Ok(meta("gnudb"))).unwrap();
-        assert_eq!(read_cache(&p).unwrap().source, "gnudb");
+        lookup_with(Some(&p), false, || Err(nf("x")), || Ok(meta("ctdb"))).unwrap();
+        assert_eq!(read_cache(&p).unwrap().source, "ctdb");
 
         let p = tmp.0.join("tr.json");
-        let m = lookup_with(Some(&p), false, || Err(tr("x")), || Ok(meta("gnudb"))).unwrap();
-        assert_eq!(m.source, "gnudb");
+        let m = lookup_with(Some(&p), false, || Err(tr("x")), || Ok(meta("ctdb"))).unwrap();
+        assert_eq!(m.source, "ctdb");
         assert!(!p.exists());
     }
 
@@ -825,7 +920,7 @@ mod tests {
             Some(&p),
             false,
             || panic!("musicbrainz must not be asked"),
-            || panic!("gnudb must not be asked"),
+            || panic!("ctdb must not be asked"),
         )
         .unwrap();
         assert_eq!(m.source, "cached");

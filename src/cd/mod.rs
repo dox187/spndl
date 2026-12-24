@@ -40,8 +40,6 @@ pub struct DiscInfo {
     pub lead_out_lba: u32,
     /// MusicBrainz disc ID (also the metadata cache key).
     pub disc_id: String,
-    /// Classic CDDB/freedb 32-bit disc id, for the gnudb fallback.
-    pub cddb_id: u32,
 }
 
 impl DiscInfo {
@@ -162,7 +160,6 @@ mod tests {
             ],
             lead_out_lba: 75 * 180,
             disc_id: "x".into(),
-            cddb_id: 0,
         }
     }
 

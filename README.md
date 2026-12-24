@@ -77,9 +77,10 @@ the middle; if they run early or late, `[` and `]` move them by 0.25 s, and
 spndl remembers that offset for the track. Lyrics without timing stay still
 and you scroll them yourself. Lyrics are off until you press `l`.
 
-The cover comes from the Cover Art Archive. To use your own picture, save it
-as `~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file always
-wins. `c` shows it still, cut into a CD that spins while the music plays,
+The cover comes from the Cover Art Archive, or from iTunes when the archive
+has none and artist, album and track count match. To use your own picture,
+save it as `~/.cache/spndl/covers/<disc_id>.jpg` (or `.png`); a local file
+always wins. `c` shows it still, cut into a CD that spins while the music plays,
 or not at all; with the cover off nothing is downloaded. `C` switches how
 the picture is drawn: kitty graphics, quarter blocks, half blocks, braille
 or ASCII. The default, `auto`, uses kitty graphics where the terminal
@@ -146,9 +147,12 @@ gradient = ["#002b36", "#268bd2", "#2aa198", "#b58900"]  # optional, low to high
 spndl needs no account and sends nothing personal. It uses:
 
 - **MusicBrainz** to identify the disc and get the album, artist and track
-  titles, with **gnudb** as a fallback. This happens whenever a disc is read.
+  titles, with the **CUETools database** (CTDB, which includes freedb and
+  Discogs data) as a fallback. This happens whenever a disc is read; only the
+  disc's track positions are sent.
 - **LRCLIB** for lyrics, only while lyrics are shown. `lyrics = "off"` stops it.
-- **Cover Art Archive** for the cover. `cover = "off"` stops it.
+- **Cover Art Archive** for the cover, then Apple's **iTunes search**, which is
+  sent the artist and album name. `cover = "off"` stops both.
 
 Everything is cached in `~/.cache/spndl/`, so each disc is looked up once.
 If a lookup fails, spndl retries in the background; `m` retries at once.

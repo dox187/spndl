@@ -1,5 +1,5 @@
 //! Disc-ID computation: MusicBrainz (SHA-1, per the spec at
-//! <https://musicbrainz.org/doc/Disc_ID_Calculation>) and classic CDDB.
+//! <https://musicbrainz.org/doc/Disc_ID_Calculation>).
 //! Implemented directly so we don't need libdiscid.
 
 use sha1::{Digest, Sha1};
@@ -57,27 +57,6 @@ fn b64_musicbrainz(data: &[u8]) -> String {
     out
 }
 
-/// Classic CDDB disc id (for the gnudb fallback lookup).
-pub fn cddb_disc_id(track_lbas: &[u32], lead_out_lba: u32) -> u32 {
-    fn digit_sum(mut n: u32) -> u32 {
-        let mut s = 0;
-        while n > 0 {
-            s += n % 10;
-            n /= 10;
-        }
-        s
-    }
-    if track_lbas.is_empty() {
-        return 0;
-    }
-    let n: u32 = track_lbas
-        .iter()
-        .map(|&lba| digit_sum((lba + LBA_OFFSET) / 75))
-        .sum();
-    let total = (lead_out_lba + LBA_OFFSET) / 75 - (track_lbas[0] + LBA_OFFSET) / 75;
-    ((n % 0xff) << 24) | (total << 8) | track_lbas.len() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,11 +78,5 @@ mod tests {
         assert_eq!(id.len(), 28);
         assert!(id.ends_with('-'));
         assert!(!id.contains('+') && !id.contains('/') && !id.contains('='));
-    }
-
-    #[test]
-    fn cddb_low_byte_is_track_count() {
-        let id = cddb_disc_id(&[0, 15213, 32164], 95312);
-        assert_eq!(id & 0xff, 3);
     }
 }
